@@ -1,6 +1,7 @@
 'use client';
 
 import { FormEvent, useEffect, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   ArrowDownRight,
   ArrowRight,
@@ -23,7 +24,61 @@ import {
 import { authClient } from '@/lib/auth-client';
 
 type Attachment = { id: string; file: File; preview?: string };
-type Project = { id: string; title: string; prompt: string; createdAt: string };
+type Project = { id: string; title: string; prompt: string; status: string; createdAt: string | Date };
+type PendingSubmission = { id: 'pending'; prompt: string; files: Array<{ name: string; type: string; lastModified: number; blob: Blob }> };
+
+function pendingSubmissionStore() {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('appforge-pending-project', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('submissions', { keyPath: 'id' });
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function savePendingSubmission(prompt: string, attachments: Attachment[]) {
+  const database = await pendingSubmissionStore();
+  const record: PendingSubmission = {
+    id: 'pending',
+    prompt,
+    files: attachments.map(({ file }) => ({ name: file.name, type: file.type, lastModified: file.lastModified, blob: file })),
+  };
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction('submissions', 'readwrite');
+    transaction.objectStore('submissions').put(record);
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
+  database.close();
+}
+
+async function takePendingSubmission(): Promise<{ prompt: string; attachments: Attachment[] } | null> {
+  const database = await pendingSubmissionStore();
+  const record = await new Promise<PendingSubmission | undefined>((resolve, reject) => {
+    const request = database.transaction('submissions', 'readonly').objectStore('submissions').get('pending');
+    request.onsuccess = () => resolve(request.result as PendingSubmission | undefined);
+    request.onerror = () => reject(request.error);
+  });
+  if (!record) {
+    database.close();
+    return null;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction('submissions', 'readwrite');
+    transaction.objectStore('submissions').delete('pending');
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+  });
+  database.close();
+  return {
+    prompt: record.prompt,
+    attachments: record.files.map(({ name, type, lastModified, blob }) => {
+      const file = new File([blob], name, { type, lastModified });
+      return { id: `${name}-${lastModified}-${Math.random()}`, file, preview: type.startsWith('image/') ? URL.createObjectURL(file) : undefined };
+    }),
+  };
+}
 
 const suggestions = [
   { icon: '✦', label: 'A habit tracker that feels like a game' },
@@ -39,6 +94,7 @@ const communityProjects = [
 ];
 
 export default function Home() {
+  const router = useRouter();
   const { data: session, isPending } = authClient.useSession();
   const user = session?.user;
   const [prompt, setPrompt] = useState('');
@@ -47,6 +103,7 @@ export default function Home() {
   const [authOpen, setAuthOpen] = useState(false);
   const [createAccount, setCreateAccount] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
+  const [isSubmittingProject, setIsSubmittingProject] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authSuccess, setAuthSuccess] = useState('');
   const [notice, setNotice] = useState('');
@@ -55,13 +112,62 @@ export default function Home() {
   const attachmentCleanupRef = useRef<Attachment[]>([]);
   const pendingIdeaRef = useRef(false);
 
-  useEffect(() => {
-    const savedIdea = window.sessionStorage.getItem('appforge_pending_idea');
-    if (savedIdea) {
-      setPrompt(savedIdea);
-      pendingIdeaRef.current = true;
-      window.sessionStorage.removeItem('appforge_pending_idea');
+  const createProject = async (idea: string, referenceAssets: Attachment[]) => {
+    if (isSubmittingProject) return;
+    setIsSubmittingProject(true);
+    setNotice(referenceAssets.length ? 'Uploading references and creating your project…' : 'Creating your project…');
+    try {
+      const formData = new FormData();
+      formData.set('prompt', idea);
+      referenceAssets.forEach(({ file }) => formData.append('assets', file, file.name));
+      const response = await fetch('/api/projects', { method: 'POST', body: formData, credentials: 'same-origin' });
+      const payload = await response.json().catch(() => ({}));
+      if (response.status === 401) {
+        pendingIdeaRef.current = true;
+        setAuthError('Your sign-in expired. Sign in again to create this project.');
+        setAuthOpen(true);
+        setNotice('Sign in to finish creating your project.');
+        return;
+      }
+      if (!response.ok) throw new Error(payload.error || 'We could not create your project. Please try again.');
+
+      const created = payload.project as { id: string; title: string; prompt: string; status: string; createdAt?: string };
+      setProjects((current) => [{
+        id: created.id,
+        title: created.title,
+        prompt: created.prompt || idea,
+        status: created.status || 'created',
+        createdAt: created.createdAt || new Date().toISOString(),
+      }, ...current]);
+      pendingIdeaRef.current = false;
+      setPrompt('');
+      setAttachments([]);
+      attachmentCleanupRef.current.forEach((attachment) => { if (attachment.preview) URL.revokeObjectURL(attachment.preview); });
+      attachmentCleanupRef.current = [];
+      router.push(`/workspace/${encodeURIComponent(created.id)}`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'We could not create your project. Please try again.');
+    } finally {
+      setIsSubmittingProject(false);
     }
+  };
+
+  useEffect(() => {
+    let active = true;
+    void takePendingSubmission().then((pending) => {
+      if (!active || !pending) return;
+      pendingIdeaRef.current = true;
+      setPrompt(pending.prompt);
+      setAttachments(pending.attachments);
+    }).catch(() => {
+      const savedIdea = window.sessionStorage.getItem('appforge_pending_idea');
+      if (savedIdea && active) {
+        pendingIdeaRef.current = true;
+        setPrompt(savedIdea);
+        window.sessionStorage.removeItem('appforge_pending_idea');
+      }
+    });
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
@@ -108,18 +214,23 @@ export default function Home() {
 
   useEffect(() => {
     if (!user || !pendingIdeaRef.current || !prompt.trim()) return;
-    const idea = prompt.trim();
     pendingIdeaRef.current = false;
-    setProjects((current) => [{
-      id: `${Date.now()}`,
-      title: idea.split(/[.!?\n]/)[0].slice(0, 42) || 'Untitled project',
-      prompt: idea,
-      createdAt: 'Just now',
-    }, ...current]);
-    setPrompt('');
-    setAttachments([]);
-    setNotice('You’re signed in — your app idea is saved as a new project.');
-  }, [user, prompt]);
+    void createProject(prompt.trim(), attachments);
+  }, [user, prompt, attachments]);
+
+  useEffect(() => {
+    if (!user) {
+      setProjects([]);
+      return;
+    }
+    let active = true;
+    void fetch('/api/projects', { credentials: 'same-origin', cache: 'no-store' }).then(async (response) => {
+      if (!response.ok) return;
+      const payload = await response.json();
+      if (active && Array.isArray(payload.projects)) setProjects(payload.projects);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [user]);
 
   useEffect(() => {
     attachmentCleanupRef.current = attachments;
@@ -167,15 +278,7 @@ export default function Home() {
       return;
     }
 
-    setProjects((current) => [{
-      id: `${Date.now()}`,
-      title: idea.split(/[.!?\n]/)[0].slice(0, 42) || 'Untitled project',
-      prompt: idea,
-      createdAt: 'Just now',
-    }, ...current]);
-    setPrompt('');
-    setAttachments([]);
-    setNotice('Your idea is saved as a new project.');
+    void createProject(idea, attachments);
   };
 
   const submitAuth = async (event: FormEvent<HTMLFormElement>) => {
@@ -206,10 +309,16 @@ export default function Home() {
     }
   };
 
-  const startSocialSignIn = (provider: 'google' | 'github') => {
+  const startSocialSignIn = async (provider: 'google' | 'github') => {
     setAuthError('');
-    if (prompt.trim()) window.sessionStorage.setItem('appforge_pending_idea', prompt.trim());
-    window.location.assign(`/api/auth/social/start?provider=${provider}`);
+    setAuthBusy(true);
+    try {
+      if (prompt.trim()) await savePendingSubmission(prompt.trim(), attachments);
+      window.location.assign(`/api/auth/social/start?provider=${provider}`);
+    } catch {
+      setAuthBusy(false);
+      setAuthError('We could not preserve your prompt and files for sign-in. Please try again or continue with email.');
+    }
   };
 
   const signOut = async () => {
@@ -284,12 +393,12 @@ export default function Home() {
           )}
           <div className="prompt-footer">
             <div className="prompt-tools">
-              <input ref={attachmentRef} className="sr-only" type="file" multiple accept="image/*,.pdf,.txt,.md,.fig,.figma" onChange={(event) => { addAttachments(event.target.files); event.currentTarget.value = ''; }} />
-              <button className="tool-button" type="button" onClick={() => attachmentRef.current?.click()}><Paperclip size={16} /><span>Attach</span></button>
+              <input ref={attachmentRef} className="sr-only" type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif,image/avif,application/pdf,text/plain,text/markdown,application/json" onChange={(event) => { addAttachments(event.target.files); event.currentTarget.value = ''; }} />
+              <button className="tool-button" type="button" disabled={isSubmittingProject} onClick={() => attachmentRef.current?.click()}><Paperclip size={16} /><span>Attach</span></button>
               <span className="tool-separator" />
               <button className="platform-button" type="button" aria-label="Target platform: iOS and Android"><Smartphone size={15} /><span>iOS & Android</span><ChevronDown size={14} /></button>
             </div>
-            <button className="send-button" type="submit" aria-label="Create app"><ArrowUp size={18} /></button>
+            <button className="send-button" type="submit" aria-label="Create project" disabled={isSubmittingProject}><ArrowUp size={18} /></button>
           </div>
         </form>
         <div className="prompt-hint"><LockKeyhole size={13} /> Your ideas are private until you choose to share them.</div>
@@ -315,7 +424,7 @@ export default function Home() {
             <h2>{user ? 'Your projects' : 'A little inspiration'}</h2>
             <p>{user ? 'All your app ideas, in one place.' : 'See what the community is dreaming up.'}</p>
           </div>
-          {user && projects.length > 0 && <button className="new-project-button" type="button" onClick={() => document.getElementById('app-prompt')?.focus()}><Plus size={16} /> New project</button>}
+          {user && <button className="new-project-button" type="button" onClick={() => document.getElementById('app-prompt')?.focus()}><Plus size={16} /> New project</button>}
           {!user && <a className="see-all-link" href="#community">Explore the community <ArrowRight size={15} /></a>}
         </div>
 
@@ -324,7 +433,7 @@ export default function Home() {
             <div className="project-grid">
               {projects.map((project, index) => <article className="project-card" key={project.id}>
                 <ProjectArtwork tone={['lavender', 'mint', 'peach'][index % 3]} />
-                <div className="project-card-content"><div className="project-meta"><span>APP IDEA</span><span>{project.createdAt}</span></div><h3>{project.title}</h3><p>{project.prompt}</p></div>
+                <div className="project-card-content"><div className="project-meta"><span>APP IDEA</span><span className="status-label">{project.status}</span></div><h3><a className="project-title-link" href={`/workspace/${encodeURIComponent(project.id)}`}>{project.title}</a></h3><p>{project.prompt}</p></div>
               </article>)}
             </div>
           ) : (
@@ -355,7 +464,7 @@ export default function Home() {
 
       {authOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setAuthOpen(false); }}>
         <section className="auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-title">
-          <button className="modal-close" type="button" aria-label="Close sign in dialog" onClick={() => setAuthOpen(false)}><X size={18} /></button>
+          <button className="modal-close" type="button" aria-label="Close sign in dialog" disabled={authBusy} onClick={() => setAuthOpen(false)}><X size={18} /></button>
           <div className="modal-brand-mark"><Command size={21} /></div>
           <span className="section-kicker">WELCOME TO APPFORGE</span>
           <h2 id="auth-title">{createAccount ? 'Make it yours.' : 'Welcome back.'}</h2>

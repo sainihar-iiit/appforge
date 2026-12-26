@@ -47,3 +47,22 @@ export async function getUserCredits(userId: string): Promise<number | null> {
     .limit(1);
   return account?.credits ?? null;
 }
+
+/** Ensure an existing CloudHike account has a local profile without granting a signup bonus. */
+export async function ensureCloudHikeUser(identity: CloudHikeIdentity) {
+  await db.insert(appUsers).values({
+    id: identity.id,
+    name: identity.name,
+    email: identity.email,
+    credits: 0,
+  }).onConflictDoNothing();
+
+  const [account] = await db
+    .select({ id: appUsers.id, credits: appUsers.credits })
+    .from(appUsers)
+    .where(eq(appUsers.id, identity.id))
+    .limit(1);
+
+  if (!account) throw new Error('Unable to load the account record.');
+  return account;
+}

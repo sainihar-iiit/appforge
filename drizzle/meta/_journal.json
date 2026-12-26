@@ -8,6 +8,13 @@
       "when": 1798294523896,
       "tag": "0000_certain_major_mapleleaf",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798298437264,
+      "tag": "0001_little_korath",
+      "breakpoints": true
     }
   ]
 }
