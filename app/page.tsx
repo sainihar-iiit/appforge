@@ -10,7 +10,7 @@ import {
   Command,
   FileText,
   Figma,
-  Image as ImageIcon,
+  Github,
   LayoutGrid,
   LockKeyhole,
   Menu,
@@ -53,6 +53,73 @@ export default function Home() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const attachmentRef = useRef<HTMLInputElement>(null);
   const attachmentCleanupRef = useRef<Attachment[]>([]);
+  const pendingIdeaRef = useRef(false);
+
+  useEffect(() => {
+    const savedIdea = window.sessionStorage.getItem('appforge_pending_idea');
+    if (savedIdea) {
+      setPrompt(savedIdea);
+      pendingIdeaRef.current = true;
+      window.sessionStorage.removeItem('appforge_pending_idea');
+    }
+  }, []);
+
+  useEffect(() => {
+    const fragment = new URLSearchParams(window.location.hash.slice(1));
+    const token = fragment.get('token');
+    const providerError = fragment.get('error');
+    if (!token && !providerError) return;
+
+    // The OAuth token is in the URL fragment (never sent to the server); remove it before any request.
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+    if (!token) {
+      setAuthOpen(true);
+      setAuthError(providerError ? 'Google or GitHub sign-in was not completed. You can try again.' : 'Sign-in was not completed. Please try again.');
+      return;
+    }
+
+    let active = true;
+    setAuthBusy(true);
+    void fetch('/api/auth/social/callback', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ token }),
+    }).then(async (response) => {
+      const payload = await response.json().catch(() => ({}));
+      if (!active) return;
+      if (!response.ok) {
+        setAuthOpen(true);
+        setAuthError(payload.error || 'We could not verify your provider sign-in. Please try again.');
+        return;
+      }
+      window.dispatchEvent(new Event('appforge:session-change'));
+      setAuthOpen(false);
+      setNotice('You’re signed in — welcome to AppForge.');
+    }).catch(() => {
+      if (!active) return;
+      setAuthOpen(true);
+      setAuthError('We could not finish provider sign-in. Please try again.');
+    }).finally(() => {
+      if (active) setAuthBusy(false);
+    });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!user || !pendingIdeaRef.current || !prompt.trim()) return;
+    const idea = prompt.trim();
+    pendingIdeaRef.current = false;
+    setProjects((current) => [{
+      id: `${Date.now()}`,
+      title: idea.split(/[.!?\n]/)[0].slice(0, 42) || 'Untitled project',
+      prompt: idea,
+      createdAt: 'Just now',
+    }, ...current]);
+    setPrompt('');
+    setAttachments([]);
+    setNotice('You’re signed in — your app idea is saved as a new project.');
+  }, [user, prompt]);
 
   useEffect(() => {
     attachmentCleanupRef.current = attachments;
@@ -93,6 +160,7 @@ export default function Home() {
       return;
     }
     if (!user) {
+      pendingIdeaRef.current = true;
       setAuthError('');
       setAuthOpen(true);
       setNotice('Sign in to save your app idea as a project.');
@@ -138,6 +206,12 @@ export default function Home() {
     }
   };
 
+  const startSocialSignIn = (provider: 'google' | 'github') => {
+    setAuthError('');
+    if (prompt.trim()) window.sessionStorage.setItem('appforge_pending_idea', prompt.trim());
+    window.location.assign(`/api/auth/social/start?provider=${provider}`);
+  };
+
   const signOut = async () => {
     await authClient.signOut();
     setProjects([]);
@@ -164,6 +238,7 @@ export default function Home() {
             {user ? (
               <>
                 <a className="header-project-link" href="#my-projects"><LayoutGrid size={16} /> My projects</a>
+                {user.credits !== null && <span className="credit-badge"><Sparkles size={13} /> {user.credits} credits</span>}
                 <button className="user-chip" type="button" onClick={signOut} title="Sign out">
                   <span className="user-avatar">{(user.name || user.email || 'A').slice(0, 1).toUpperCase()}</span>
                   <span className="user-name">{user.name || 'Account'}</span>
@@ -172,8 +247,8 @@ export default function Home() {
               </>
             ) : (
               <>
-                <button className="sign-in-link" type="button" onClick={() => { setCreateAccount(false); setAuthOpen(true); }}>Sign in</button>
-                <button className="header-cta" type="button" onClick={() => { setCreateAccount(true); setAuthOpen(true); }}>Get started <ArrowRight size={15} /></button>
+                <button className="sign-in-link" type="button" onClick={() => { setCreateAccount(false); setAuthError(''); setAuthOpen(true); }}>Sign in</button>
+                <button className="header-cta" type="button" onClick={() => { setCreateAccount(true); setAuthError(''); setAuthOpen(true); }}>Sign up <ArrowRight size={15} /></button>
               </>
             )}
           </div>
@@ -285,6 +360,15 @@ export default function Home() {
           <span className="section-kicker">WELCOME TO APPFORGE</span>
           <h2 id="auth-title">{createAccount ? 'Make it yours.' : 'Welcome back.'}</h2>
           <p className="modal-subtitle">{createAccount ? 'Create an account to save your ideas and projects.' : 'Sign in to pick up where your ideas left off.'}</p>
+          <div className="social-auth-options">
+            <button className="social-auth-button" type="button" disabled={authBusy} onClick={() => startSocialSignIn('google')}>
+              <GoogleMark /> Continue with Google
+            </button>
+            <button className="social-auth-button" type="button" disabled={authBusy} onClick={() => startSocialSignIn('github')}>
+              <Github size={17} /> Continue with GitHub
+            </button>
+          </div>
+          <div className="auth-divider"><span>OR CONTINUE WITH EMAIL</span></div>
           <form className="auth-form" onSubmit={submitAuth}>
             {createAccount && <label>Your name<input name="name" type="text" autoComplete="name" placeholder="Alex Morgan" required /></label>}
             <label>Email address<input name="email" type="email" autoComplete="email" placeholder="you@example.com" required /></label>
@@ -300,6 +384,15 @@ export default function Home() {
       {authSuccess && <span className="sr-only" aria-live="polite">{authSuccess}</span>}
     </main>
   );
+}
+
+function GoogleMark() {
+  return <svg aria-hidden="true" viewBox="0 0 48 48" width="17" height="17">
+    <path fill="#FFC107" d="M43.6 24.5c0-1.4-.1-2.8-.4-4.1H24v7.8h11a9.4 9.4 0 0 1-4.1 6.2v5.1h6.6c3.9-3.6 6.1-8.8 6.1-15Z" />
+    <path fill="#FF3D00" d="M24 44c5.5 0 10.1-1.8 13.5-4.8l-6.6-5.1c-1.8 1.2-4.1 2-6.9 2-5.3 0-9.8-3.6-11.4-8.4H5.8v5.3A20 20 0 0 0 24 44Z" />
+    <path fill="#4CAF50" d="M12.6 27.7a12 12 0 0 1 0-7.4V15H5.8a20 20 0 0 0 0 18l6.8-5.3Z" />
+    <path fill="#1976D2" d="M24 11.9c3 0 5.7 1 7.8 3.1l5.8-5.8C34.1 5.9 29.5 4 24 4A20 20 0 0 0 5.8 15l6.8 5.3c1.6-4.8 6.1-8.4 11.4-8.4Z" />
+  </svg>;
 }
 
 function ProjectArtwork({ tone }: { tone: string }) {
