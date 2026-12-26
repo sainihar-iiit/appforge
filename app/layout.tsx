@@ -2,8 +2,8 @@ import "./globals.css";
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
-  title: "Next.js Premium Startup Boilerplate",
-  description: "Created using the ultimate interactive Next.js stack generator CLI.",
+  title: "AppForge — Make something people love",
+  description: "Turn your app idea into a beautiful first draft with AppForge. No code required.",
 };
 
 export default function RootLayout({
