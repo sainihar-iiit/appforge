@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowDownToLine,
   ArrowUp,
@@ -13,117 +13,290 @@ import {
   Folder,
   FolderOpen,
   GripVertical,
-  Image,
   Layers3,
   MoreHorizontal,
-  Paperclip,
-  Plus,
   QrCode,
   Share2,
   Smartphone,
   Sparkles,
   X,
 } from 'lucide-react';
+import type { PlannedScreen, ProjectAgentMessage, ProjectAgentState } from '@/lib/project-agent-types';
 
 type WorkspaceClientProps = {
+  projectId: string;
   projectTitle: string;
   projectPrompt: string;
   userName: string;
 };
 
-type Screen = { id: string; name: string; kind: 'home' | 'explore' | 'profile' };
+type AgentCommand =
+  | { action: 'start' }
+  | { action: 'message'; message: string }
+  | { action: 'reorder'; screenIds: string[] }
+  | { action: 'confirm' };
 
-const initialScreens: Screen[] = [
-  { id: 'home', name: 'Home', kind: 'home' },
-  { id: 'explore', name: 'Explore', kind: 'explore' },
-  { id: 'profile', name: 'Profile', kind: 'profile' },
-];
+type AgentEvent =
+  | { type: 'status'; status: ProjectAgentState['status']; message: string; screenId?: string }
+  | { type: 'assistant-delta'; delta: string }
+  | { type: 'screen-code-delta'; screenId: string; delta: string }
+  | { type: 'state'; state: ProjectAgentState }
+  | { type: 'error'; message: string };
 
-const sourceFiles = [
-  { name: 'app', type: 'folder', depth: 0 },
-  { name: '(tabs)', type: 'folder', depth: 1 },
-  { name: 'index.tsx', type: 'tsx', depth: 2 },
-  { name: 'explore.tsx', type: 'tsx', depth: 2 },
-  { name: '_layout.tsx', type: 'tsx', depth: 1 },
-  { name: 'components', type: 'folder', depth: 0 },
-  { name: 'ui', type: 'folder', depth: 1 },
-  { name: 'Button.tsx', type: 'tsx', depth: 2 },
-  { name: 'constants', type: 'folder', depth: 0 },
-  { name: 'theme.ts', type: 'ts', depth: 1 },
-  { name: 'assets', type: 'folder', depth: 0 },
-  { name: 'icon.png', type: 'image', depth: 1 },
-  { name: 'app.json', type: 'json', depth: 0 },
-];
+type ProjectFile = { name: string; type: 'folder' | 'tsx' | 'ts' | 'json'; depth: number; screenId?: string };
 
-function ScreenArtwork({ kind }: { kind: Screen['kind'] }) {
+function getProjectFiles(screens: PlannedScreen[]): ProjectFile[] {
+  return [
+    { name: 'app', type: 'folder', depth: 0 },
+    { name: '(tabs)', type: 'folder', depth: 1 },
+    ...screens.map((screen) => ({
+      name: `${screen.id}.tsx`,
+      type: 'tsx' as const,
+      depth: 2,
+      screenId: screen.id,
+    })),
+    { name: '_layout.tsx', type: 'tsx', depth: 1 },
+    { name: 'components', type: 'folder', depth: 0 },
+    { name: 'ui', type: 'folder', depth: 1 },
+    { name: 'Button.tsx', type: 'tsx', depth: 2 },
+    { name: 'constants', type: 'folder', depth: 0 },
+    { name: 'theme.ts', type: 'ts', depth: 1 },
+    { name: 'app.json', type: 'json', depth: 0 },
+  ];
+}
+
+function ScreenArtwork({ screen, projectTitle }: { screen: PlannedScreen; projectTitle: string }) {
   return (
-    <div className={`screen-art screen-art--${kind}`} aria-hidden="true">
-      <div className="art-status"><span>9:41</span><span>● ● ▰</span></div>
-      {kind === 'home' && <>
-        <div className="art-brand"><span className="art-brand-icon"><Sparkles size={10} /></span><span>goodday</span><span className="art-avatar" /></div>
-        <div className="art-title">A little better,<br />every day.</div>
-        <div className="art-card art-card--green"><span className="art-label">TODAY'S FOCUS</span><strong>Make space<br />to breathe.</strong><span className="art-card-button">View your plan <span>↗</span></span></div>
-        <div className="art-section-label"><strong>Your habits</strong><span>See all</span></div>
-        <div className="art-habit"><span className="art-habit-icon">✦</span><span><strong>Morning stretch</strong><small>5 minutes</small></span><span className="art-check"><Check size={8} /></span></div>
-        <div className="art-habit"><span className="art-habit-icon art-habit-icon--peach">☼</span><span><strong>Drink some water</strong><small>2 of 8 glasses</small></span><span className="art-check art-check--empty" /></div>
-      </>}
-      {kind === 'explore' && <>
-        <div className="art-heading">Explore</div>
-        <div className="art-search">⌕ <span>Find your next favorite</span></div>
-        <div className="art-feature"><span>GOOD THINGS, GROWING</span><strong>Small steps.<br />Big feelings.</strong><span className="art-feature-image">✳</span></div>
-        <div className="art-section-label"><strong>Find your rhythm</strong><span>See all</span></div>
-        <div className="art-category-row"><span>✦<small>Mindful</small></span><span>☼<small>Energy</small></span><span>♧<small>Rest</small></span></div>
-        <div className="art-section-label"><strong>Made for you</strong><span>···</span></div>
-        <div className="art-explore-card"><span /><span><strong>Take a mindful pause</strong><small>4 min · Just for you</small></span></div>
-      </>}
-      {kind === 'profile' && <>
-        <div className="art-heading">Your space</div>
-        <div className="art-profile"><span className="art-profile-avatar">J</span><strong>Jamie Morgan</strong><small>Showing up for yourself since May</small></div>
-        <div className="art-streak"><span>✦</span><span><small>YOUR CURRENT STREAK</small><strong>5 days in a row</strong></span><span>↗</span></div>
-        <div className="art-section-label"><strong>Your progress</strong><span>This week⌄</span></div>
-        <div className="art-progress"><span /><span /><span /><span /><span /><span /><span /></div>
-        <div className="art-section-label"><strong>Settings</strong></div>
-        <div className="art-setting"><span>◷</span><strong>Daily reminders</strong><span>›</span></div>
-        <div className="art-setting"><span>✳</span><strong>Your preferences</strong><span>›</span></div>
-      </>}
-      <div className="art-tab-bar"><span className={kind === 'home' ? 'is-active' : ''}>⌂</span><span className={kind === 'explore' ? 'is-active' : ''}>⌕</span><span>♡</span><span className={kind === 'profile' ? 'is-active' : ''}>◉</span></div>
+    <div className="generated-screen-art">
+      <div className="generated-art-status"><span>9:41</span><span>● ● ▰</span></div>
+      <div className="generated-art-brand"><span className="generated-art-mark"><Sparkles size={9} /></span>{projectTitle}</div>
+      <strong className="generated-art-title">{screen.name}</strong>
+      <span className="generated-art-purpose">{screen.purpose}</span>
+      <div className="generated-art-feature"><span className="generated-art-feature-mark"><Layers3 size={12} /></span><span /><span /><span /></div>
+      <div className="generated-art-list">
+        {screen.keyFeatures.slice(0, 3).map((feature, index) => <span key={`${screen.id}-${index}`}><i />{feature}</span>)}
+      </div>
+      <div className="generated-art-tabs"><span /><span /><span /><span /></div>
     </div>
   );
 }
 
-function DevicePreview({ kind }: { kind: Screen['kind'] }) {
+function DevicePreview({ screen, projectTitle }: { screen: PlannedScreen; projectTitle: string }) {
   return (
     <div className="device-frame">
       <div className="device-island" />
-      <ScreenArtwork kind={kind} />
+      <ScreenArtwork screen={screen} projectTitle={projectTitle} />
     </div>
   );
 }
 
-export default function WorkspaceClient({ projectTitle, projectPrompt, userName }: WorkspaceClientProps) {
+export default function WorkspaceClient({ projectId, projectTitle, projectPrompt, userName }: WorkspaceClientProps) {
   const [activeTab, setActiveTab] = useState<'preview' | 'code'>('preview');
-  const [activeFile, setActiveFile] = useState('index.tsx');
-  const [selectedScreen, setSelectedScreen] = useState('home');
-  const [screens, setScreens] = useState(initialScreens);
+  const [activeFile, setActiveFile] = useState('app.json');
+  const [selectedScreen, setSelectedScreen] = useState('');
   const [draggedScreen, setDraggedScreen] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(false);
+  const [agentState, setAgentState] = useState<ProjectAgentState | null>(null);
+  const [agentLoaded, setAgentLoaded] = useState(false);
+  const [isWorking, setIsWorking] = useState(false);
+  const [composerText, setComposerText] = useState('');
+  const [liveAssistantText, setLiveAssistantText] = useState('');
+  const [liveCode, setLiveCode] = useState('');
+  const [liveCodeScreenId, setLiveCodeScreenId] = useState('');
+  const [progressMessage, setProgressMessage] = useState('');
+  const [agentError, setAgentError] = useState('');
+  const initializedProject = useRef<string | null>(null);
+  const automaticScreenIndex = useRef<number | null>(null);
 
-  const selectedScreenData = screens.find((screen) => screen.id === selectedScreen) ?? screens[0];
+  const screens = agentState?.plan ?? [];
+  const generatedScreens = agentState?.generatedScreens ?? [];
+  const activeScreenId = screens.some((screen) => screen.id === selectedScreen) ? selectedScreen : screens[0]?.id ?? '';
+  const selectedScreenData = screens.find((screen) => screen.id === activeScreenId);
+  const selectedGeneratedScreen = generatedScreens.find((screen) => screen.id === selectedScreenData?.id);
+  const projectFiles = getProjectFiles(screens);
   const initial = userName.trim().charAt(0).toUpperCase() || 'A';
+
+  const runAgentAction = useCallback(async (command: AgentCommand) => {
+    setIsWorking(true);
+    setAgentError('');
+    setLiveAssistantText('');
+    setLiveCode('');
+    setLiveCodeScreenId('');
+    try {
+      const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/agent`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(command),
+      });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null) as { error?: string; state?: ProjectAgentState | null } | null;
+        if (payload && 'state' in payload) setAgentState(payload.state ?? null);
+        throw new Error(payload?.error || 'The AI agent could not complete that step.');
+      }
+
+      if (response.headers.get('content-type')?.includes('application/json')) {
+        const payload = await response.json() as { state?: ProjectAgentState | null };
+        if ('state' in payload) setAgentState(payload.state ?? null);
+        return;
+      }
+
+      if (!response.body) throw new Error('The AI response stream was unavailable. Please retry.');
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let pending = '';
+      const handleEvent = (event: AgentEvent) => {
+        if (event.type === 'status') {
+          setProgressMessage(event.message);
+          setAgentState((current) => current ? { ...current, status: event.status } : {
+            version: 1,
+            status: event.status,
+            summary: null,
+            plan: null,
+            messages: [],
+            generatedScreens: [],
+            nextScreenIndex: 0,
+            error: null,
+            updatedAt: new Date().toISOString(),
+          });
+          if (event.screenId) {
+            setSelectedScreen(event.screenId);
+            setActiveFile(`${event.screenId}.tsx`);
+            setLiveCodeScreenId(event.screenId);
+          }
+        } else if (event.type === 'assistant-delta') {
+          setLiveAssistantText((current) => current + event.delta);
+        } else if (event.type === 'screen-code-delta') {
+          setLiveCodeScreenId(event.screenId);
+          setLiveCode((current) => current + event.delta);
+        } else if (event.type === 'state') {
+          setAgentState(event.state);
+          setAgentError(event.state.error ?? '');
+          setLiveAssistantText('');
+          setLiveCode('');
+        } else {
+          setAgentError(event.message);
+        }
+      };
+      const handleLine = (line: string) => {
+        if (line.trim()) handleEvent(JSON.parse(line) as AgentEvent);
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        pending += decoder.decode(value, { stream: !done });
+        const lines = pending.split('\n');
+        pending = lines.pop() ?? '';
+        lines.forEach(handleLine);
+        if (done) break;
+      }
+      handleLine(pending);
+    } catch (error) {
+      setAgentError(error instanceof Error ? error.message : 'The AI agent could not complete that step.');
+    } finally {
+      setIsWorking(false);
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    let active = true;
+    async function loadAgentState() {
+      try {
+        const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/agent`, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        });
+        if (!response.ok) {
+          const payload = await response.json().catch(() => null) as { error?: string } | null;
+          throw new Error(payload?.error || 'Could not load the AI agent for this project.');
+        }
+        const payload = await response.json() as { state: ProjectAgentState | null };
+        if (!active) return;
+        setAgentState(payload.state);
+        setAgentError(payload.state?.error ?? '');
+        setAgentLoaded(true);
+        if (!payload.state && initializedProject.current !== projectId) {
+          initializedProject.current = projectId;
+          void runAgentAction({ action: 'start' });
+        }
+      } catch (error) {
+        if (active) {
+          setAgentError(error instanceof Error ? error.message : 'Could not load the AI agent for this project.');
+          setAgentLoaded(true);
+        }
+      }
+    }
+    void loadAgentState();
+    return () => { active = false; };
+  }, [projectId, runAgentAction]);
+
+  useEffect(() => {
+    if (!agentState || !['planning', 'generating'].includes(agentState.status)) return;
+    const timer = window.setInterval(() => {
+      void fetch(`/api/projects/${encodeURIComponent(projectId)}/agent`, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      }).then(async (response) => {
+        if (!response.ok) return;
+        const payload = await response.json() as { state: ProjectAgentState | null };
+        if (payload.state) {
+          setAgentState(payload.state);
+          setAgentError(payload.state.error ?? '');
+        }
+      }).catch(() => {
+        setAgentError('Connection interrupted while checking agent progress. The run may still be working.');
+      });
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [agentState?.status, projectId]);
+
+  useEffect(() => {
+    if (agentState?.status !== 'awaiting_generation' || isWorking) return;
+    if (automaticScreenIndex.current === agentState.nextScreenIndex) return;
+    automaticScreenIndex.current = agentState.nextScreenIndex;
+    void runAgentAction({ action: 'confirm' });
+  }, [agentState?.status, agentState?.nextScreenIndex, isWorking, runAgentAction]);
 
   function moveScreen(targetId: string) {
     if (!draggedScreen || draggedScreen === targetId) return;
-    setScreens((current) => {
-      const next = [...current];
-      const from = next.findIndex((screen) => screen.id === draggedScreen);
-      const to = next.findIndex((screen) => screen.id === targetId);
-      if (from < 0 || to < 0) return current;
-      const [moved] = next.splice(from, 1);
-      next.splice(to, 0, moved);
-      return next;
-    });
+    if (agentState?.status !== 'awaiting_confirmation') return;
+    const next = [...screens];
+    const from = next.findIndex((screen) => screen.id === draggedScreen);
+    const to = next.findIndex((screen) => screen.id === targetId);
+    if (from < 0 || to < 0) return;
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
     setDraggedScreen(null);
+    void runAgentAction({ action: 'reorder', screenIds: next.map((screen) => screen.id) });
   }
+
+  function submitChatMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const message = composerText.trim();
+    if (!message || isWorking || agentState?.status !== 'awaiting_confirmation') return;
+    setComposerText('');
+    setAgentState((current) => current ? {
+      ...current,
+      status: 'planning',
+      messages: [...current.messages, {
+        id: `pending-${Date.now()}`,
+        role: 'user',
+        content: message,
+        createdAt: new Date().toISOString(),
+      }],
+    } : current);
+    void runAgentAction({ action: 'message', message });
+  }
+
+  const canRevisePlan = agentState?.status === 'awaiting_confirmation';
+  const isGenerating = agentState?.status === 'generating' || agentState?.status === 'awaiting_generation';
+  const isPlanning = agentState?.status === 'planning';
+  const plannedScreenCount = screens.length;
+  const generatedScreenCount = generatedScreens.length;
+  const currentPlanIndex = agentState?.nextScreenIndex ?? 0;
+  const activeCodeScreen = screens.find((screen) => `${screen.id}.tsx` === activeFile);
+  const activeGeneratedCode = generatedScreens.find((screen) => screen.id === activeCodeScreen?.id)?.componentCode;
+  const visibleCode = liveCodeScreenId === activeCodeScreen?.id && liveCode ? liveCode : activeGeneratedCode;
 
   return (
     <main className="workspace-page">
@@ -152,69 +325,102 @@ export default function WorkspaceClient({ projectTitle, projectPrompt, userName 
             <button className="icon-button" type="button" aria-label="More chat options"><MoreHorizontal size={18} /></button>
           </div>
           <div className="chat-context"><span className="chat-context-icon"><Sparkles size={14} /></span><span><strong>Building from your idea</strong><small>{projectTitle}</small></span></div>
-          <div className="chat-messages">
-            <div className="assistant-message">
-              <span className="assistant-avatar"><Sparkles size={13} /></span>
-              <div><span className="message-author">AppForge assistant <span>just now</span></span><p>Let’s bring your idea to life. I’ve set up a workspace for <strong>{projectTitle}</strong> — tell me what you’d like to shape first.</p></div>
-            </div>
+          <div aria-live="polite" className="chat-messages">
             <div className="user-message">
               <span className="message-author">Your app idea</span>
               <p>{projectPrompt}</p>
             </div>
-            <div className="assistant-message assistant-message--followup">
-              <span className="assistant-avatar"><Sparkles size={13} /></span>
-              <div><span className="message-author">AppForge assistant <span>just now</span></span><p>Your canvas is ready. We can refine the screens together as the app takes shape.</p></div>
-            </div>
+            {agentState?.messages.map((message: ProjectAgentMessage) => (
+              <div className={message.role === 'user' ? 'user-message' : 'assistant-message'} key={message.id}>
+                {message.role === 'assistant' && <span className="assistant-avatar"><Sparkles size={13} /></span>}
+                <div>
+                  <span className="message-author">{message.role === 'assistant' ? 'AppForge assistant' : 'You'} <span>{new Intl.DateTimeFormat('en', { hour: 'numeric', minute: '2-digit' }).format(new Date(message.createdAt))}</span></span>
+                  <p>{message.content}</p>
+                </div>
+              </div>
+            ))}
+            {liveAssistantText && (
+              <div className="assistant-message assistant-message--streaming">
+                <span className="assistant-avatar"><Sparkles size={13} /></span>
+                <div><span className="message-author">AppForge assistant <span>writing</span></span><p>{liveAssistantText}<span className="streaming-caret" /></p></div>
+              </div>
+            )}
+            {agentState?.plan && (
+              <section className="agent-plan-card">
+                <div className="agent-plan-heading"><span className="agent-plan-icon"><Layers3 size={13} /></span><span><strong>Screen plan</strong><small>{plannedScreenCount} screens · {canRevisePlan ? 'review the order' : isGenerating ? 'generating one at a time' : agentState.status === 'completed' ? 'components ready' : 'plan confirmed'}</small></span></div>
+                <p className="agent-plan-summary">{agentState.summary}</p>
+                <ol className="agent-plan-list">
+                  {screens.map((screen, index) => (
+                    <li key={screen.id}>
+                      <span className="agent-plan-number">{String(index + 1).padStart(2, '0')}</span>
+                      <span className="agent-plan-screen-info"><strong>{screen.name}</strong><small>{screen.purpose}</small><small className="agent-plan-design">{screen.designNotes}</small><span className="agent-plan-features">{screen.keyFeatures.join(' · ')}</span></span>
+                    </li>
+                  ))}
+                </ol>
+                {canRevisePlan && <button className="confirm-plan-button" disabled={isWorking} onClick={() => void runAgentAction({ action: 'confirm' })} type="button"><Check size={14} /> Confirm plan &amp; generate screens <ArrowUp size={13} /></button>}
+                {isGenerating && <div className="plan-generation-status"><span className="agent-spinner" /> Generating screen {Math.min(currentPlanIndex + 1, plannedScreenCount)} of {plannedScreenCount}</div>}
+                {agentState.status === 'completed' && <div className="plan-generation-status plan-generation-status--complete"><Check size={13} /> All screens generated</div>}
+              </section>
+            )}
+            {(isWorking || isPlanning || isGenerating) && <div className="agent-progress"><span className="agent-spinner" /><span>{progressMessage || (isPlanning ? 'Reviewing your app idea…' : isGenerating ? 'Building your screens one at a time…' : 'The AI agent is getting started…')}</span></div>}
+            {agentError && <div className="agent-error" role="alert"><span>{agentError}</span>{(!agentState || agentState.status === 'failed' || agentState.status === 'awaiting_generation') && <button onClick={() => void runAgentAction(agentState?.plan ? { action: 'confirm' } : { action: 'start' })} type="button">Retry</button>}</div>}
+            {!agentLoaded && <div className="agent-progress"><span className="agent-spinner" /><span>Connecting to your AI agent…</span></div>}
           </div>
-          <div className="chat-composer">
-            <textarea aria-label="Message the AI assistant" placeholder="Ask anything about your app..." rows={3} />
+          <form className={`chat-composer${!canRevisePlan ? ' chat-composer--locked' : ''}`} onSubmit={submitChatMessage}>
+            <textarea aria-label="Message the AI assistant" disabled={!canRevisePlan || isWorking} onChange={(event) => setComposerText(event.target.value)} placeholder={canRevisePlan ? 'Ask for a change to the plan…' : 'You can request changes after the plan is ready.'} rows={3} value={composerText} />
             <div className="composer-footer">
-              <button className="composer-tool" type="button" aria-label="Attach a file"><Paperclip size={16} /></button>
-              <span className="composer-hint">AI can make mistakes</span>
-              <button className="send-button" type="button" aria-label="Send message"><ArrowUp size={16} /></button>
+              <span className="composer-hint">{canRevisePlan ? 'Your feedback updates the plan' : 'The agent will ask before generating'}</span>
+              <button className="send-button" disabled={!canRevisePlan || isWorking || !composerText.trim()} type="submit" aria-label="Send message"><ArrowUp size={16} /></button>
             </div>
-          </div>
-          <div className="chat-footer-note"><span className="online-dot" /> AppForge is ready to help</div>
+          </form>
+          <div className="chat-footer-note"><span className={`online-dot${isWorking || isPlanning || isGenerating ? ' online-dot--working' : ''}`} />{isGenerating ? 'Generating screens one by one' : isPlanning ? 'Updating your app plan' : canRevisePlan ? 'Review your plan or ask for changes' : agentState?.status === 'completed' ? 'Your screen generation is complete' : agentState?.status === 'failed' ? 'The last step needs a retry' : 'AppForge is preparing your plan'}</div>
         </aside>
 
         <section className="canvas-panel" aria-label="Screen canvas">
           <div className="canvas-toolbar">
             <div className="canvas-heading"><span className="panel-kicker">WORKSPACE</span><h2>Canvas <span className="canvas-count">{screens.length}</span></h2></div>
             <div className="canvas-actions">
-              <span className="canvas-hint"><GripVertical size={14} /> Drag to arrange</span>
+              <span className="canvas-hint"><GripVertical size={14} /> {canRevisePlan ? 'Drag to reorder' : 'Screen plan'}</span>
               <button className="canvas-icon-button" type="button" aria-label="Canvas options"><MoreHorizontal size={18} /></button>
             </div>
           </div>
           <div className="canvas-workarea">
             <div className="canvas-grid" />
-            <div className="canvas-workarea-label"><span><span className="canvas-live-dot" /> {screens.length} screens</span><span>100%</span></div>
-            <div className="screen-board">
+            <div className="canvas-workarea-label"><span><span className="canvas-live-dot" /> {screens.length ? `${screens.length} planned screens` : 'Waiting for your plan'}</span><span>100%</span></div>
+            {screens.length ? <div className="screen-board">
               {screens.map((screen, index) => (
                 <button
-                  aria-label={`${screen.name} screen, drag to rearrange`}
-                  aria-pressed={selectedScreen === screen.id}
-                  className={`screen-card${selectedScreen === screen.id ? ' screen-card--selected' : ''}${draggedScreen === screen.id ? ' screen-card--dragging' : ''}`}
-                  draggable
+                  aria-label={`${screen.name} screen${canRevisePlan ? ', drag to reorder' : ''}`}
+                  aria-pressed={activeScreenId === screen.id}
+                  className={`screen-card screen-card--planned${activeScreenId === screen.id ? ' screen-card--selected' : ''}${draggedScreen === screen.id ? ' screen-card--dragging' : ''}`}
+                  draggable={canRevisePlan}
                   key={screen.id}
-                  onClick={() => setSelectedScreen(screen.id)}
+                  onClick={() => { setSelectedScreen(screen.id); setActiveFile(`${screen.id}.tsx`); }}
                   onDragEnd={() => setDraggedScreen(null)}
                   onDragOver={(event) => event.preventDefault()}
-                  onDragStart={() => setDraggedScreen(screen.id)}
+                  onDragStart={(event) => {
+                    if (!canRevisePlan) { event.preventDefault(); return; }
+                    setDraggedScreen(screen.id);
+                  }}
                   onDrop={() => moveScreen(screen.id)}
                   type="button"
                 >
-                  <span className="screen-card-top"><span><GripVertical size={13} /> {screen.name}</span><span className="screen-card-menu">{index === 0 ? '01' : `0${index + 1}`}</span></span>
-                  <span className="screen-thumb"><ScreenArtwork kind={screen.kind} /></span>
-                  <span className="screen-card-bottom"><span><Smartphone size={11} /> iPhone</span><span>Edit screen <span aria-hidden="true">↗</span></span></span>
+                  <span className="screen-card-top"><span>{canRevisePlan && <GripVertical size={13} />}{screen.name}</span><span className="screen-card-menu">{String(index + 1).padStart(2, '0')}</span></span>
+                  <span className="screen-thumb"><ScreenArtwork screen={screen} projectTitle={projectTitle} /></span>
+                  <span className="screen-card-bottom"><span><Smartphone size={11} /> iPhone</span><span className={`screen-state screen-state--${generatedScreens.some((generated) => generated.id === screen.id) ? 'ready' : isGenerating && index === currentPlanIndex ? 'building' : 'planned'}`}>{generatedScreens.some((generated) => generated.id === screen.id) ? 'Ready' : isGenerating && index === currentPlanIndex ? 'Building…' : 'Planned'}</span></span>
                 </button>
               ))}
-              <button className="add-screen-card" type="button" aria-label="Add a screen">
-                <span><Plus size={18} /></span><strong>Add screen</strong><small>Start with a blank screen</small>
-              </button>
-            </div>
-            <div className="canvas-zoom"><button type="button" aria-label="Zoom out">−</button><span>100%</span><button type="button" aria-label="Zoom in">+</button></div>
+            </div> : (
+              <div className="agent-canvas-empty">
+                <span className="agent-canvas-icon"><Sparkles size={20} /></span>
+                <strong>{agentLoaded ? 'Your screen plan is on its way' : 'Connecting to your AI agent'}</strong>
+                <p>The agent will map your idea into a clear set of mobile screens before it builds anything.</p>
+                {isWorking && <span className="agent-progress"><span className="agent-spinner" />{progressMessage || 'Understanding your app idea…'}</span>}
+              </div>
+            )}
+            {screens.length > 0 && <div className="canvas-zoom"><button type="button" aria-label="Zoom out">−</button><span>100%</span><button type="button" aria-label="Zoom in">+</button></div>}
           </div>
-          <div className="canvas-statusbar"><span><span className="canvas-status-indicator" /> All changes saved</span><span>3 screens · iPhone 16</span></div>
+          <div className="canvas-statusbar"><span><span className="canvas-status-indicator" />{agentState?.status === 'completed' ? 'All screens generated' : agentState?.status === 'awaiting_confirmation' ? 'Plan ready for review' : agentState?.status === 'failed' ? 'Agent run paused' : 'Agent is working'}</span><span>{generatedScreenCount} of {plannedScreenCount} screens · iPhone 16</span></div>
         </section>
 
         <aside className="preview-panel">
@@ -230,12 +436,14 @@ export default function WorkspaceClient({ projectTitle, projectPrompt, userName 
           {activeTab === 'preview' ? (
             <div className="preview-content" role="tabpanel">
               <div className="preview-stage">
-                <div className="preview-stage-top"><span className="preview-stage-label"><span /> Preview</span><button className="preview-refresh" type="button" aria-label="Refresh preview"><MoreHorizontal size={17} /></button></div>
-                <DevicePreview kind={selectedScreenData.kind} />
-                <div className="preview-caption"><span className="preview-build-dot" /> Preview is ready <span className="preview-divider">·</span> {selectedScreenData.name}</div>
+                <div className="preview-stage-top"><span className="preview-stage-label"><span /> {selectedGeneratedScreen ? 'Screen generated' : 'Screen concept'}</span><button className="preview-refresh" type="button" aria-label="Preview options"><MoreHorizontal size={17} /></button></div>
+                {selectedScreenData ? <DevicePreview screen={selectedScreenData} projectTitle={projectTitle} /> : (
+                  <div className="device-empty"><Smartphone size={25} /><strong>App preview</strong><span>Your planned screens will appear here.</span></div>
+                )}
+                <div className="preview-caption"><span className="preview-build-dot" />{selectedGeneratedScreen ? 'Generated screen' : selectedScreenData ? 'Plan preview' : 'Waiting for screen plan'}{selectedScreenData && <> <span className="preview-divider">·</span> {selectedScreenData.name}</>}</div>
               </div>
               <div className="preview-lower-actions">
-                <button className="expo-button" onClick={() => setShowQr(true)} type="button"><QrCode size={16} /><span><strong>Scan with Expo Go</strong><small>Try your app on a real device</small></span><span className="expo-arrow">↗</span></button>
+                <button className="expo-button" onClick={() => setShowQr(true)} type="button"><QrCode size={16} /><span><strong>Scan with Expo Go</strong><small>Connect a build to test on your device</small></span><span className="expo-arrow">↗</span></button>
                 <div className="preview-utility-row"><span><span className="expo-status-dot" /> Expo Go preview</span><button type="button">Device settings <ChevronDown size={12} /></button></div>
               </div>
             </div>
@@ -244,18 +452,23 @@ export default function WorkspaceClient({ projectTitle, projectPrompt, userName 
               <div className="code-explorer">
                 <div className="explorer-heading"><span>EXPLORER</span><MoreHorizontal size={16} /></div>
                 <div className="file-tree" aria-label="Project files">
-                  {sourceFiles.map((file) => {
+                  {projectFiles.map((file) => {
                     const isFolder = file.type === 'folder';
                     return (
                       <button
                         aria-current={!isFolder && activeFile === file.name ? 'page' : undefined}
                         className={`file-tree-item${!isFolder && activeFile === file.name ? ' file-tree-item--active' : ''}`}
                         key={`${file.name}-${file.depth}`}
-                        onClick={() => { if (!isFolder) setActiveFile(file.name); }}
+                        onClick={() => {
+                          if (!isFolder) {
+                            setActiveFile(file.name);
+                            if (file.screenId) setSelectedScreen(file.screenId);
+                          }
+                        }}
                         style={{ paddingLeft: `${12 + file.depth * 15}px` }}
                         type="button"
                       >
-                        {isFolder ? (file.name === 'app' ? <FolderOpen size={14} /> : <Folder size={14} />) : file.type === 'json' ? <FileJson2 size={14} /> : file.type === 'image' ? <Image size={14} /> : <FileCode2 size={14} />}
+                        {isFolder ? (file.name === 'app' ? <FolderOpen size={14} /> : <Folder size={14} />) : file.type === 'json' ? <FileJson2 size={14} /> : <FileCode2 size={14} />}
                         <span>{file.name}</span>
                       </button>
                     );
@@ -267,11 +480,19 @@ export default function WorkspaceClient({ projectTitle, projectPrompt, userName 
                 <div className="editor-tab"><FileCode2 size={13} /><span>{activeFile}</span><button type="button" aria-label="Close file"><X size={13} /></button></div>
                 <div className="editor-content">
                   {activeFile === 'app.json' ? (
-                    <pre><code><span className="code-bracket">{'{'}</span>{'\n'}  <span className="code-key">"expo"</span>: <span className="code-bracket">{'{'}</span>{'\n'}    <span className="code-key">"name"</span>: <span className="code-string">"goodday"</span>,{'\n'}    <span className="code-key">"slug"</span>: <span className="code-string">"goodday"</span>,{'\n'}    <span className="code-key">"version"</span>: <span className="code-string">"1.0.0"</span>{'\n'}  <span className="code-bracket">{'}'}</span>{'\n'}<span className="code-bracket">{'}'}</span></code></pre>
+                    <pre><code>{JSON.stringify({ expo: { name: projectTitle, slug: projectTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), version: '1.0.0' } }, null, 2)}</code></pre>
                   ) : activeFile === 'theme.ts' ? (
-                    <pre><code><span className="code-key">export const</span> theme = <span className="code-bracket">{'{'}</span>{'\n'}  colors: <span className="code-bracket">{'{'}</span>{'\n'}    primary: <span className="code-string">'#789052'</span>,{'\n'}    background: <span className="code-string">'#F8F8F2'</span>,{'\n'}    surface: <span className="code-string">'#FFFFFF'</span>,{'\n'}  <span className="code-bracket">{'}'}</span>,{'\n'}<span className="code-bracket">{'}'}</span>;</code></pre>
+                    <pre><code>{`export const theme = {
+  colors: {
+    primary: '#789052',
+    background: '#F8F8F2',
+    surface: '#FFFFFF',
+  },
+};`}</code></pre>
+                  ) : activeFile.endsWith('.tsx') ? (
+                    <pre><code>{visibleCode ?? '// Confirm your plan to generate this screen.'}</code></pre>
                   ) : (
-                    <pre><code><span className="code-muted">1</span>  <span className="code-key">import</span> <span className="code-bracket">{'{'}</span> View, Text <span className="code-bracket">{'}'}</span> <span className="code-key">from</span> <span className="code-string">'react-native'</span>;{'\n'}<span className="code-muted">2</span>  <span className="code-key">import</span> <span className="code-bracket">{'{'}</span> SafeAreaView <span className="code-bracket">{'}'}</span> <span className="code-key">from</span> <span className="code-string">'react-native-safe-area-context'</span>;{'\n'}<span className="code-muted">3</span>{'\n'}<span className="code-muted">4</span>  <span className="code-key">export default function</span> <span className="code-function">{activeFile === 'explore.tsx' ? 'ExploreScreen' : 'HomeScreen'}</span>() <span className="code-bracket">{'{'}</span>{'\n'}<span className="code-muted">5</span>    <span className="code-key">return</span> ({'\n'}<span className="code-muted">6</span>      <span className="code-bracket">{'<'}</span><span className="code-tag">SafeAreaView</span><span className="code-bracket">{'>'}</span>{'\n'}<span className="code-muted">7</span>        <span className="code-bracket">{'<'}</span><span className="code-tag">View</span> <span className="code-attr">style</span>=<span className="code-bracket">{'{'}</span>styles.container<span className="code-bracket">{'}'}{'>'}</span>{'\n'}<span className="code-muted">8</span>          <span className="code-bracket">{'<'}</span><span className="code-tag">Text</span> <span className="code-attr">style</span>=<span className="code-bracket">{'{'}</span>styles.title<span className="code-bracket">{'}'}{'>'}</span>{'\n'}<span className="code-muted">9</span>            A little better, every day.{'\n'}<span className="code-muted">10</span>         <span className="code-bracket">{'<'}/</span><span className="code-tag">Text</span><span className="code-bracket">{'>'}</span>{'\n'}<span className="code-muted">11</span>         <span className="code-bracket">{'<'}</span><span className="code-tag">Text</span><span className="code-bracket">{'>'}</span>Your habits<span className="code-bracket">{'<'}/</span><span className="code-tag">Text</span><span className="code-bracket">{'>'}</span>{'\n'}<span className="code-muted">12</span>       <span className="code-bracket">{'<'}/</span><span className="code-tag">View</span><span className="code-bracket">{'>'}</span>{'\n'}<span className="code-muted">13</span>     <span className="code-bracket">{'<'}/</span><span className="code-tag">SafeAreaView</span><span className="code-bracket">{'>'}</span>{'\n'}<span className="code-muted">14</span>   );{'\n'}<span className="code-muted">15</span> <span className="code-bracket">{'}'}</span></code></pre>
+                    <pre><code>{`import { Stack } from 'expo-router';\n\nexport default function AppLayout() {\n  return <Stack screenOptions={{ headerShown: false }} />;\n}`}</code></pre>
                   )}
                 </div>
                 <div className="editor-statusbar"><span>TypeScript React</span><span>UTF-8&nbsp; · &nbsp;Ln 1, Col 1</span></div>
