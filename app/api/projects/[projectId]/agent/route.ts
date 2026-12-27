@@ -6,12 +6,27 @@ import { z } from 'zod';
 import { db } from '@/db';
 import { projects } from '@/db/schema';
 import {
+  getCloudHikeScreenRun,
+  getScreenGenerationWorkerUrl,
+  startCloudHikeScreenRun,
+  type CloudHikeJobRun,
+  verifyCloudHikeJobRequest,
+} from '@/lib/cloudhike-jobs';
+import {
+  getOwnedProject,
+  saveProjectAgentState,
+  updateProjectGenerationState,
+} from '@/lib/project-agent-state';
+import {
+  APP_SCREEN_LIMIT,
   createPlanningAgent,
   createScreenAgent,
   generatedScreenOutputSchema,
   getProjectAgentRunner,
   projectPlanOutputSchema,
+  validateGeneratedScreen,
   validatePlanScreens,
+  validateThemePackage,
 } from '@/lib/project-agent';
 import type {
   GeneratedScreen,
@@ -19,6 +34,7 @@ import type {
   ProjectAgentMessage,
   ProjectAgentState,
 } from '@/lib/project-agent-types';
+import { DEFAULT_THEME_PACKAGE } from '@/lib/project-agent-types';
 import { getAuthenticatedCloudHikeUser } from '@/lib/require-user';
 
 export const runtime = 'nodejs';
@@ -26,6 +42,7 @@ export const maxDuration = 300;
 
 type RouteParams = { params: Promise<{ projectId: string }> };
 type AgentEvent =
+  | { type: 'heartbeat' }
   | { type: 'status'; status: ProjectAgentState['status']; message: string; screenId?: string }
   | { type: 'assistant-delta'; delta: string }
   | { type: 'screen-code-delta'; screenId: string; delta: string }
@@ -35,9 +52,14 @@ type AgentEvent =
 const commandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('start') }),
   z.object({ action: z.literal('message'), message: z.string().trim().min(1).max(2000) }),
-  z.object({ action: z.literal('reorder'), screenIds: z.array(z.string().min(1)).min(3).max(10) }),
+  z.object({ action: z.literal('reorder'), screenIds: z.array(z.string().min(1)).min(1).max(10) }),
   z.object({ action: z.literal('confirm') }),
 ]);
+const screenJobPayloadSchema = z.object({
+  projectId: z.string().uuid(),
+  userId: z.string().min(1).max(255),
+  generationId: z.string().uuid(),
+});
 
 function createMessage(role: ProjectAgentMessage['role'], content: string): ProjectAgentMessage {
   return { id: randomUUID(), role, content, createdAt: new Date().toISOString() };
@@ -45,10 +67,11 @@ function createMessage(role: ProjectAgentMessage['role'], content: string): Proj
 
 function createInitialState(): ProjectAgentState {
   return {
-    version: 1,
+    version: 2,
     status: 'planning',
     summary: null,
     plan: null,
+    themePackage: null,
     messages: [],
     generatedScreens: [],
     nextScreenIndex: 0,
@@ -73,55 +96,40 @@ function getAgentFailureMessage(error: unknown, fallback: string) {
   return fallback;
 }
 
-async function saveState(projectId: string, userId: string, state: ProjectAgentState) {
-  const updatedAt = new Date();
-  state.updatedAt = updatedAt.toISOString();
-  await db.update(projects).set({ agentState: state, updatedAt }).where(and(
-    eq(projects.id, projectId),
-    eq(projects.userId, userId),
-  ));
-}
-
-async function getOwnedProject(projectId: string, userId: string) {
-  if (!/^[0-9a-f-]{36}$/i.test(projectId)) return null;
-  const [project] = await db.select({
-    id: projects.id,
-    userId: projects.userId,
-    prompt: projects.prompt,
-    agentState: projects.agentState,
-  }).from(projects).where(and(
-    eq(projects.id, projectId),
-    eq(projects.userId, userId),
-  )).limit(1);
-  return project ?? null;
-}
-
 function createEventStream(
   request: NextRequest,
   task: (send: (event: AgentEvent) => void) => Promise<void>,
 ) {
   const encoder = new TextEncoder();
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
   return new Response(new ReadableStream<Uint8Array>({
     start(controller) {
-      let closed = false;
       const send = (event: AgentEvent) => {
         if (!closed && !request.signal.aborted) {
           controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
         }
       };
+      heartbeat = setInterval(() => send({ type: 'heartbeat' }), 15000);
       void task(send).catch((error: unknown) => {
         console.error('[project-agent] Request failed', {
           errorName: error instanceof Error ? error.name : 'UnknownError',
         });
         send({ type: 'error', message: 'The AI agent could not complete that step. Please try again.' });
       }).finally(() => {
+        if (heartbeat) clearInterval(heartbeat);
+        heartbeat = undefined;
         if (!closed) {
           closed = true;
           controller.close();
         }
       });
     },
-    cancel() {},
+    cancel() {
+      closed = true;
+      if (heartbeat) clearInterval(heartbeat);
+      heartbeat = undefined;
+    },
   }), {
     headers: {
       'Cache-Control': 'no-cache, no-transform',
@@ -221,7 +229,7 @@ ${prompt}
 </project_brief>
 
 <current_plan>
-${JSON.stringify({ summary: state.summary, screens: state.plan })}
+${JSON.stringify({ summary: state.summary, screens: state.plan, themePackage: state.themePackage ?? null })}
 </current_plan>
 
 <recent_conversation>
@@ -253,19 +261,25 @@ async function runPlanning(
       'assistantMessage',
     );
     const parsed = projectPlanOutputSchema.safeParse(output);
-    if (!parsed.success || !validatePlanScreens(parsed.data.screens)) {
+    if (
+      !parsed.success
+      || !validatePlanScreens(parsed.data.screens)
+      || !validateThemePackage(parsed.data.themePackage)
+    ) {
       throw new Error('The AI agent returned an invalid screen plan.');
     }
 
     state = {
       ...state,
+      version: 2,
       status: 'awaiting_confirmation',
       summary: parsed.data.summary,
       plan: parsed.data.screens,
+      themePackage: parsed.data.themePackage,
       messages: [...state.messages, createMessage('assistant', parsed.data.assistantMessage)],
       error: null,
     };
-    await saveState(projectId, userId, state);
+    await saveProjectAgentState(projectId, userId, state);
     send({ type: 'state', state });
   } catch (error) {
     const errorMessage = getAgentFailureMessage(error, 'I could not finish the plan just now. Please retry or adjust your request.');
@@ -274,7 +288,7 @@ async function runPlanning(
       status: state.plan ? 'awaiting_confirmation' : 'failed',
       error: errorMessage,
     };
-    await saveState(projectId, userId, state);
+    await saveProjectAgentState(projectId, userId, state);
     console.error('[project-agent] Planning failed', {
       errorName: error instanceof Error ? error.name : 'UnknownError',
       errorStatus: getAgentFailureStatus(error),
@@ -284,7 +298,13 @@ async function runPlanning(
   }
 }
 
-function screenInput(prompt: string, summary: string, plan: PlannedScreen[], screen: PlannedScreen) {
+function screenInput(
+  prompt: string,
+  summary: string,
+  plan: PlannedScreen[],
+  themePackage: ProjectAgentState['themePackage'],
+  screen: PlannedScreen,
+) {
   return `Implement this one screen from the user's confirmed mobile app plan.
 
 <original_app_request>
@@ -295,9 +315,94 @@ ${prompt}
 ${JSON.stringify({ summary, screens: plan })}
 </confirmed_app_plan>
 
+<shared_theme_package>
+${JSON.stringify(themePackage)}
+</shared_theme_package>
+
+<generated_app_contract>
+- The file is screens/${screen.id}.tsx.
+- App.tsx registers all planned ids and provides AppScreenProps from ../types.
+- The configured screen limit is ${APP_SCREEN_LIMIT}; this generation request implements only the current planned screen.
+- Use AppDataProvider from ../data/AppDataProvider for persistent data via collection-based get/list/set/remove calls; it currently uses local AsyncStorage behind an adapter whose default backend target is CloudHike.
+- Use the shared runtime ThemeProvider from ../theme. Theme changes update tokens without regenerating screens.
+- Every navigation id must exist in the confirmed plan. Unknown ids are handled by the app shell with a missing-screen message.
+- Stable testID values and the editableElements manifest are reserved for future canvas element selection and inline editing.
+</generated_app_contract>
+
 <screen_to_implement>
 ${JSON.stringify(screen)}
 </screen_to_implement>`;
+}
+
+function createGenerationProgressPublisher(
+  projectId: string,
+  userId: string,
+  generationId: string,
+  screenId: string,
+  initialState: ProjectAgentState,
+) {
+  let liveScreenCode = initialState.liveScreenCode ?? '';
+  let progressMessage = initialState.progressMessage ?? '';
+  let dirty = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let writeChain: Promise<void> = Promise.resolve();
+  let writeFailure: unknown;
+
+  const flush = async () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (!dirty) {
+      await writeChain;
+      if (writeFailure) throw writeFailure;
+      return;
+    }
+
+    dirty = false;
+    const codeSnapshot = liveScreenCode;
+    const messageSnapshot = progressMessage;
+    writeChain = writeChain.then(async () => {
+      const nextState = await updateProjectGenerationState(projectId, userId, generationId, (state) => ({
+        ...state,
+        liveScreenId: screenId,
+        liveScreenCode: codeSnapshot,
+        progressMessage: messageSnapshot,
+      }));
+      if (!nextState) throw new Error('The screen-generation job is no longer active.');
+    }).catch((error: unknown) => {
+      writeFailure = error;
+      throw error;
+    });
+    await writeChain;
+  };
+
+  const scheduleFlush = () => {
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      void flush().catch((error: unknown) => {
+        writeFailure = error;
+        console.error('[project-agent] Could not persist streamed screen progress', {
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        });
+      });
+    }, 250);
+  };
+
+  const send = (event: AgentEvent) => {
+    if (event.type === 'status' && event.status === 'generating') {
+      progressMessage = event.message;
+      dirty = true;
+      scheduleFlush();
+    } else if (event.type === 'screen-code-delta' && event.screenId === screenId) {
+      liveScreenCode += event.delta;
+      dirty = true;
+      scheduleFlush();
+    }
+  };
+
+  return { send, flush };
 }
 
 async function runScreenGeneration(
@@ -307,11 +412,13 @@ async function runScreenGeneration(
   userId: string,
   prompt: string,
   initialState: ProjectAgentState,
+  flushProgress?: () => Promise<void>,
 ) {
   let state = initialState;
   try {
     const plan = state.plan;
     if (!plan?.length) throw new Error('The project has no confirmed screen plan.');
+    const themePackage = state.themePackage ?? DEFAULT_THEME_PACKAGE;
     const index = state.nextScreenIndex;
     const plannedScreen = plan[index];
     if (!plannedScreen) throw new Error('The next planned screen could not be found.');
@@ -326,46 +433,424 @@ async function runScreenGeneration(
       request,
       send,
       createScreenAgent(),
-      screenInput(prompt, state.summary ?? '', plan, plannedScreen),
+      screenInput(prompt, state.summary ?? '', plan, themePackage, plannedScreen),
       'componentCode',
       plannedScreen.id,
     );
     const parsed = generatedScreenOutputSchema.safeParse(output);
-    if (!parsed.success) throw new Error(`The AI agent returned invalid code for ${plannedScreen.name}.`);
+    if (!parsed.success || !validateGeneratedScreen(parsed.data, plannedScreen, plan)) {
+      throw new Error(`The AI agent returned invalid or incomplete code for ${plannedScreen.name}.`);
+    }
 
     const generatedScreen: GeneratedScreen = {
       ...plannedScreen,
       componentCode: parsed.data.componentCode,
+      navigationTargets: parsed.data.navigationTargets,
+      editableElements: parsed.data.editableElements,
       generatedAt: new Date().toISOString(),
     };
+    await flushProgress?.();
     const nextScreenIndex = index + 1;
     state = {
       ...state,
+      version: 2,
+      themePackage,
       status: nextScreenIndex < plan.length ? 'awaiting_generation' : 'completed',
       generatedScreens: [...state.generatedScreens.filter((screen) => screen.id !== plannedScreen.id), generatedScreen],
       nextScreenIndex,
       error: null,
+      jobGenerationId: null,
+      jobRunId: null,
+      liveScreenId: null,
+      liveScreenCode: '',
+      progressMessage: null,
     };
-    await saveState(projectId, userId, state);
+    await saveProjectAgentState(projectId, userId, state);
     if (state.status === 'completed') {
       send({ type: 'status', status: 'completed', message: 'All planned screens are ready.' });
     }
     send({ type: 'state', state });
   } catch (error) {
-    const errorMessage = getAgentFailureMessage(error, 'Screen generation paused. Your completed screens are saved; retry to continue.');
+    let failure = error;
+    try {
+      await flushProgress?.();
+    } catch (progressError) {
+      console.error('[project-agent] Could not persist streamed screen progress', {
+        errorName: progressError instanceof Error ? progressError.name : 'UnknownError',
+      });
+      failure = progressError;
+    }
+    const errorMessage = getAgentFailureMessage(failure, 'Screen generation paused. Your completed screens are saved; retry to continue.');
     state = {
       ...state,
       status: 'failed',
       error: errorMessage,
+      jobGenerationId: null,
+      jobRunId: null,
+      liveScreenId: null,
+      liveScreenCode: '',
+      progressMessage: null,
     };
-    await saveState(projectId, userId, state);
+    await saveProjectAgentState(projectId, userId, state);
     console.error('[project-agent] Screen generation failed', {
-      errorName: error instanceof Error ? error.name : 'UnknownError',
-      errorStatus: getAgentFailureStatus(error),
+      errorName: failure instanceof Error ? failure.name : 'UnknownError',
+      errorStatus: getAgentFailureStatus(failure),
       completedScreens: state.generatedScreens.length,
     });
     send({ type: 'state', state });
     send({ type: 'error', message: errorMessage });
+  }
+}
+
+async function setGenerationFailed(
+  projectId: string,
+  userId: string,
+  generationId: string,
+  message: string,
+) {
+  return updateProjectGenerationState(projectId, userId, generationId, (state) => ({
+    ...state,
+    status: 'failed',
+    error: message,
+    jobGenerationId: null,
+    jobRunId: null,
+    liveScreenId: null,
+    liveScreenCode: '',
+    progressMessage: null,
+  }));
+}
+
+function sendGenerationFailure(
+  send: (event: AgentEvent) => void,
+  state: ProjectAgentState | null,
+  message: string,
+) {
+  if (state) send({ type: 'state', state });
+  if (state?.status === 'failed') {
+    send({ type: 'error', message: state.error ?? message });
+  } else if (!state || !['awaiting_generation', 'completed'].includes(state.status)) {
+    send({ type: 'error', message });
+  }
+}
+
+async function attachCloudHikeRunId(
+  projectId: string,
+  userId: string,
+  generationId: string,
+  runId: string,
+) {
+  return updateProjectGenerationState(projectId, userId, generationId, (state) => {
+    if (state.jobRunId && state.jobRunId !== runId) {
+      throw new Error('A different CloudHike Jobs run is already attached to this screen.');
+    }
+    return { ...state, jobRunId: runId };
+  });
+}
+
+async function runScreenGenerationJob(
+  request: NextRequest,
+  send: (event: AgentEvent) => void,
+  projectId: string,
+  userId: string,
+  prompt: string,
+  initialState: ProjectAgentState,
+) {
+  const generationId = initialState.jobGenerationId;
+  const plannedScreen = initialState.plan?.[initialState.nextScreenIndex];
+  if (!generationId || !plannedScreen) {
+    throw new Error('The screen-generation job could not be started.');
+  }
+
+  try {
+    const workerUrl = getScreenGenerationWorkerUrl(projectId);
+    if (!workerUrl) {
+      send({
+        type: 'status',
+        status: 'generating',
+        message: 'CloudHike Jobs needs a public HTTPS callback URL. Running directly for local development.',
+        screenId: plannedScreen.id,
+      });
+      await runScreenGeneration(request, send, projectId, userId, prompt, initialState);
+      return;
+    }
+
+    send({
+      type: 'status',
+      status: 'generating',
+      message: `Queueing ${plannedScreen.name} on CloudHike Jobs…`,
+      screenId: plannedScreen.id,
+    });
+    const jobRun = await startCloudHikeScreenRun(workerUrl, { projectId, userId, generationId });
+    await attachCloudHikeRunId(projectId, userId, generationId, jobRun.id);
+    send({
+      type: 'status',
+      status: 'generating',
+      message: `${plannedScreen.name} is queued on CloudHike Jobs.`,
+      screenId: plannedScreen.id,
+    });
+
+    let sentCodeLength = 0;
+    let lastProgressMessage = '';
+    let lastJobStatus: CloudHikeJobRun['status'] | null = null;
+    let nextJobPollAt = 0;
+    let jobPollFailures = 0;
+    let succeededAt: number | null = null;
+
+    while (true) {
+      const project = await getOwnedProject(projectId, userId);
+      const state = project?.agentState;
+      if (!state) throw new Error('The project state could not be read while waiting for screen generation.');
+
+      if (state.status === 'failed') {
+        sendGenerationFailure(send, state, 'Screen generation failed. Retry to continue.');
+        return;
+      }
+      if (state.status === 'awaiting_generation' || state.status === 'completed') {
+        const generatedScreen = state.generatedScreens.find((screen) => screen.id === plannedScreen.id);
+        const finalCode = generatedScreen?.componentCode ?? '';
+        if (finalCode.length > sentCodeLength && finalCode.startsWith(state.liveScreenCode ?? '')) {
+          send({
+            type: 'screen-code-delta',
+            screenId: plannedScreen.id,
+            delta: finalCode.slice(sentCodeLength),
+          });
+        } else if (sentCodeLength === 0 && finalCode) {
+          send({ type: 'screen-code-delta', screenId: plannedScreen.id, delta: finalCode });
+        }
+        send({ type: 'state', state });
+        return;
+      }
+      if (state.jobGenerationId !== generationId) {
+        throw new Error('The screen-generation job was replaced before it finished.');
+      }
+
+      const liveCode = state.liveScreenId === plannedScreen.id ? state.liveScreenCode ?? '' : '';
+      if (liveCode.length > sentCodeLength) {
+        send({
+          type: 'screen-code-delta',
+          screenId: plannedScreen.id,
+          delta: liveCode.slice(sentCodeLength),
+        });
+        sentCodeLength = liveCode.length;
+      }
+      if (state.progressMessage && state.progressMessage !== lastProgressMessage) {
+        lastProgressMessage = state.progressMessage;
+        send({
+          type: 'status',
+          status: 'generating',
+          message: state.progressMessage,
+          screenId: plannedScreen.id,
+        });
+      }
+
+      if (Date.now() >= nextJobPollAt) {
+        nextJobPollAt = Date.now() + 2000;
+        let currentRun: CloudHikeJobRun | null = null;
+        try {
+          currentRun = await getCloudHikeScreenRun(jobRun.id);
+          jobPollFailures = 0;
+        } catch (error) {
+          jobPollFailures += 1;
+          if (jobPollFailures === 3) {
+            console.error('[project-agent] CloudHike Jobs status polling is failing', {
+              errorName: error instanceof Error ? error.name : 'UnknownError',
+            });
+            send({
+              type: 'status',
+              status: 'generating',
+              message: 'Reconnecting to CloudHike Jobs while screen generation continues…',
+              screenId: plannedScreen.id,
+            });
+          }
+        }
+        if (currentRun) {
+          if (currentRun.status !== lastJobStatus) {
+            lastJobStatus = currentRun.status;
+            send({
+              type: 'status',
+              status: 'generating',
+              message: currentRun.status === 'running'
+                ? `Generating ${plannedScreen.name} on CloudHike Jobs…`
+                : `${plannedScreen.name} is ${currentRun.status} on CloudHike Jobs.`,
+              screenId: plannedScreen.id,
+            });
+          }
+          if (currentRun.status === 'failed' || currentRun.status === 'cancelled') {
+            const message = currentRun.status === 'cancelled'
+              ? 'CloudHike Jobs cancelled screen generation. Retry to continue.'
+              : 'CloudHike Jobs could not complete screen generation. Retry to continue.';
+            const failedState = await setGenerationFailed(projectId, userId, generationId, message);
+            sendGenerationFailure(send, failedState, message);
+            return;
+          }
+          if (currentRun.status === 'succeeded') {
+            succeededAt ??= Date.now();
+            if (Date.now() - succeededAt > 15000) {
+              const message = 'CloudHike Jobs finished without saving the generated screen. Retry to continue.';
+              const failedState = await setGenerationFailed(projectId, userId, generationId, message);
+              sendGenerationFailure(send, failedState, message);
+              return;
+            }
+          } else {
+            succeededAt = null;
+          }
+        }
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'CloudHike Jobs could not complete screen generation.';
+    const failedState = await setGenerationFailed(projectId, userId, generationId, message);
+    sendGenerationFailure(send, failedState, message);
+  }
+}
+
+async function claimCloudHikeGeneration(
+  projectId: string,
+  userId: string,
+  generationId: string,
+  runId: string,
+) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const project = await getOwnedProject(projectId, userId);
+    const state = project?.agentState;
+    if (!state) return { status: 'stale' as const };
+    if (state.handledJobRunIds?.includes(runId)) return { status: 'duplicate' as const, state };
+    if (state.status !== 'generating' || state.jobGenerationId !== generationId) {
+      return { status: 'stale' as const };
+    }
+    if (state.jobRunId && state.jobRunId !== runId) return { status: 'conflict' as const };
+
+    const nextState: ProjectAgentState = {
+      ...state,
+      jobRunId: runId,
+      handledJobRunIds: [...(state.handledJobRunIds ?? []), runId].slice(-20),
+      progressMessage: 'CloudHike Jobs is generating your screen…',
+      updatedAt: new Date().toISOString(),
+    };
+    const updatedAt = new Date();
+    const claimed = await db.update(projects).set({
+      agentState: nextState,
+      updatedAt,
+    }).where(and(
+      eq(projects.id, projectId),
+      eq(projects.userId, userId),
+      eq(projects.agentState, state),
+    )).returning({ id: projects.id });
+    if (claimed.length) return { status: 'claimed' as const, state: nextState };
+  }
+  return { status: 'conflict' as const };
+}
+
+async function waitForDuplicateCloudHikeGeneration(
+  request: NextRequest,
+  projectId: string,
+  userId: string,
+  generationId: string,
+) {
+  const deadline = Date.now() + 270000;
+  while (!request.signal.aborted && Date.now() < deadline) {
+    const state = (await getOwnedProject(projectId, userId))?.agentState;
+    if (!state || state.status === 'failed') return false;
+    if (state.status === 'awaiting_generation' || state.status === 'completed') return true;
+    if (state.jobGenerationId !== generationId) return false;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  return false;
+}
+
+async function handleCloudHikeScreenJob(request: NextRequest, routeProjectId: string) {
+  const contentLength = Number(request.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > 8192) {
+    return NextResponse.json({ error: 'The screen-generation job request is too large.' }, { status: 413 });
+  }
+
+  let rawBody: string;
+  try {
+    rawBody = await request.text();
+  } catch {
+    return NextResponse.json({ error: 'The screen-generation job request could not be read.' }, { status: 400 });
+  }
+  if (rawBody.length > 8192) {
+    return NextResponse.json({ error: 'The screen-generation job request is too large.' }, { status: 413 });
+  }
+  if (!verifyCloudHikeJobRequest(rawBody, request.headers.get('x-cloudhike-signature'))) {
+    return NextResponse.json({ error: 'The CloudHike Jobs signature could not be verified.' }, { status: 401 });
+  }
+
+  const runId = request.headers.get('x-cloudhike-run-id')?.trim();
+  if (!runId || !/^[a-zA-Z0-9._-]{1,128}$/.test(runId)) {
+    return NextResponse.json({ error: 'The CloudHike Jobs run id is invalid.' }, { status: 400 });
+  }
+
+  let requestBody: unknown;
+  try {
+    requestBody = JSON.parse(rawBody) as unknown;
+  } catch {
+    return NextResponse.json({ error: 'The CloudHike Jobs request body is invalid.' }, { status: 400 });
+  }
+  const parsedPayload = screenJobPayloadSchema.safeParse(requestBody);
+  if (!parsedPayload.success || parsedPayload.data.projectId.toLowerCase() !== routeProjectId.toLowerCase()) {
+    return NextResponse.json({ error: 'The screen-generation job payload is invalid.' }, { status: 400 });
+  }
+
+  try {
+    const { projectId, userId, generationId } = parsedPayload.data;
+    const project = await getOwnedProject(projectId, userId);
+    if (!project) return NextResponse.json({ error: 'Project not found.' }, { status: 404 });
+
+    const claim = await claimCloudHikeGeneration(projectId, userId, generationId, runId);
+    if (claim.status === 'duplicate') {
+      if (claim.state?.status === 'failed') {
+        return NextResponse.json({ error: 'The original screen-generation run failed.' }, { status: 500 });
+      }
+      if (
+        claim.state?.status === 'generating'
+        && claim.state.jobGenerationId === generationId
+        && !(await waitForDuplicateCloudHikeGeneration(request, projectId, userId, generationId))
+      ) {
+        return NextResponse.json({ error: 'The original CloudHike Jobs run did not finish.' }, { status: 500 });
+      }
+      return NextResponse.json({ ok: true, duplicate: true });
+    }
+    if (claim.status !== 'claimed' || !claim.state) {
+      return NextResponse.json({ error: 'This screen-generation job is no longer active.' }, { status: 409 });
+    }
+
+    const plannedScreen = claim.state.plan?.[claim.state.nextScreenIndex];
+    if (!plannedScreen) return NextResponse.json({ error: 'The planned screen could not be found.' }, { status: 409 });
+
+    const progress = createGenerationProgressPublisher(
+      projectId,
+      userId,
+      generationId,
+      plannedScreen.id,
+      claim.state,
+    );
+    await runScreenGeneration(
+      request,
+      progress.send,
+      projectId,
+      userId,
+      project.prompt,
+      claim.state,
+      progress.flush,
+    );
+
+    const latestState = (await getOwnedProject(projectId, userId))?.agentState;
+    if (latestState?.status === 'failed') {
+      return NextResponse.json({ error: 'Screen generation failed.' }, { status: 500 });
+    }
+    if (latestState?.status !== 'awaiting_generation' && latestState?.status !== 'completed') {
+      return NextResponse.json({ error: 'Screen generation did not finish.' }, { status: 500 });
+    }
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    console.error('[project-agent] CloudHike screen worker failed', {
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    });
+    return NextResponse.json({ error: 'The screen-generation worker could not finish.' }, { status: 500 });
   }
 }
 
@@ -380,20 +865,27 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
   let state = project.agentState;
   if (state && ['planning', 'generating'].includes(state.status)) {
     const lastUpdatedAt = Date.parse(state.updatedAt);
-    if (Number.isFinite(lastUpdatedAt) && Date.now() - lastUpdatedAt > 5 * 60 * 1000) {
+    const staleAfterMs = state.jobGenerationId ? 10 * 60 * 1000 : 5 * 60 * 1000;
+    if (Number.isFinite(lastUpdatedAt) && Date.now() - lastUpdatedAt > staleAfterMs) {
       state = {
         ...state,
         status: 'failed',
         error: 'The previous agent run was interrupted. Retry to continue.',
         updatedAt: new Date().toISOString(),
       };
-      await saveState(projectId, authenticated.identity.id, state);
+      await saveProjectAgentState(projectId, authenticated.identity.id, state);
     }
   }
   return NextResponse.json({ state }, { headers: { 'Cache-Control': 'no-store' } });
 }
 
 export async function POST(request: NextRequest, { params }: RouteParams) {
+  const cloudHikeSignature = request.headers.get('x-cloudhike-signature');
+  if (cloudHikeSignature !== null) {
+    const { projectId } = await params;
+    return handleCloudHikeScreenJob(request, projectId);
+  }
+
   const origin = request.headers.get('origin');
   if (origin && origin !== request.nextUrl.origin) {
     return NextResponse.json({ error: 'Request origin could not be verified.' }, { status: 403 });
@@ -532,7 +1024,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
   }
   if (currentState.nextScreenIndex >= currentState.plan.length) {
     const completedState = { ...currentState, status: 'completed' as const, error: null };
-    await saveState(projectId, authenticated.identity.id, completedState);
+    await saveProjectAgentState(projectId, authenticated.identity.id, completedState);
     return NextResponse.json({ state: completedState }, { headers: { 'Cache-Control': 'no-store' } });
   }
 
@@ -540,6 +1032,11 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     ...currentState,
     status: 'generating',
     error: null,
+    jobGenerationId: randomUUID(),
+    jobRunId: null,
+    liveScreenId: currentState.plan[currentState.nextScreenIndex].id,
+    liveScreenCode: '',
+    progressMessage: 'Preparing screen generation…',
     updatedAt: new Date().toISOString(),
   };
   const claim = await db.update(projects).set({
@@ -555,7 +1052,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       state: (await getOwnedProject(projectId, authenticated.identity.id))?.agentState ?? null,
     }, { headers: { 'Cache-Control': 'no-store' } });
   }
-  return createEventStream(request, (send) => runScreenGeneration(
+  return createEventStream(request, (send) => runScreenGenerationJob(
     request,
     send,
     projectId,

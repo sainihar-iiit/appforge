@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import {
   ArrowDownToLine,
   ArrowUp,
@@ -15,13 +15,15 @@ import {
   GripVertical,
   Layers3,
   MoreHorizontal,
+  Palette,
   QrCode,
   Share2,
   Smartphone,
   Sparkles,
   X,
 } from 'lucide-react';
-import type { PlannedScreen, ProjectAgentMessage, ProjectAgentState } from '@/lib/project-agent-types';
+import { buildWorkspaceProjectFiles } from '@/lib/generated-app-files';
+import { DEFAULT_THEME_PACKAGE, type PlannedScreen, type ProjectAgentMessage, type ProjectAgentState } from '@/lib/project-agent-types';
 
 type WorkspaceClientProps = {
   projectId: string;
@@ -37,33 +39,24 @@ type AgentCommand =
   | { action: 'confirm' };
 
 type AgentEvent =
+  | { type: 'heartbeat' }
   | { type: 'status'; status: ProjectAgentState['status']; message: string; screenId?: string }
   | { type: 'assistant-delta'; delta: string }
   | { type: 'screen-code-delta'; screenId: string; delta: string }
   | { type: 'state'; state: ProjectAgentState }
   | { type: 'error'; message: string };
 
-type ProjectFile = { name: string; type: 'folder' | 'tsx' | 'ts' | 'json'; depth: number; screenId?: string };
-
-function getProjectFiles(screens: PlannedScreen[]): ProjectFile[] {
-  return [
-    { name: 'app', type: 'folder', depth: 0 },
-    { name: '(tabs)', type: 'folder', depth: 1 },
-    ...screens.map((screen) => ({
-      name: `${screen.id}.tsx`,
-      type: 'tsx' as const,
-      depth: 2,
-      screenId: screen.id,
-    })),
-    { name: '_layout.tsx', type: 'tsx', depth: 1 },
-    { name: 'components', type: 'folder', depth: 0 },
-    { name: 'ui', type: 'folder', depth: 1 },
-    { name: 'Button.tsx', type: 'tsx', depth: 2 },
-    { name: 'constants', type: 'folder', depth: 0 },
-    { name: 'theme.ts', type: 'ts', depth: 1 },
-    { name: 'app.json', type: 'json', depth: 0 },
-  ];
-}
+type CanvasThemeVariables = CSSProperties & {
+  '--app-theme-primary': string;
+  '--app-theme-primary-foreground': string;
+  '--app-theme-background': string;
+  '--app-theme-surface': string;
+  '--app-theme-surface-alt': string;
+  '--app-theme-text': string;
+  '--app-theme-text-muted': string;
+  '--app-theme-border': string;
+  '--app-theme-accent': string;
+};
 
 function ScreenArtwork({ screen, projectTitle }: { screen: PlannedScreen; projectTitle: string }) {
   return (
@@ -92,8 +85,9 @@ function DevicePreview({ screen, projectTitle }: { screen: PlannedScreen; projec
 
 export default function WorkspaceClient({ projectId, projectTitle, projectPrompt, userName }: WorkspaceClientProps) {
   const [activeTab, setActiveTab] = useState<'preview' | 'code'>('preview');
-  const [activeFile, setActiveFile] = useState('app.json');
+  const [activeFile, setActiveFile] = useState('App.tsx');
   const [selectedScreen, setSelectedScreen] = useState('');
+  const [activeThemeId, setActiveThemeId] = useState(DEFAULT_THEME_PACKAGE.defaultThemeId);
   const [draggedScreen, setDraggedScreen] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(false);
   const [agentState, setAgentState] = useState<ProjectAgentState | null>(null);
@@ -110,11 +104,37 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
 
   const screens = agentState?.plan ?? [];
   const generatedScreens = agentState?.generatedScreens ?? [];
+  const themePackage = agentState?.themePackage?.themes.length ? agentState.themePackage : DEFAULT_THEME_PACKAGE;
+  const activeTheme = themePackage.themes.find((theme) => theme.id === activeThemeId)
+    ?? themePackage.themes.find((theme) => theme.id === themePackage.defaultThemeId)
+    ?? DEFAULT_THEME_PACKAGE.themes[0];
+  const themeVariables: CanvasThemeVariables = {
+    '--app-theme-primary': activeTheme.colors.primary,
+    '--app-theme-primary-foreground': activeTheme.colors.onPrimary,
+    '--app-theme-background': activeTheme.colors.background,
+    '--app-theme-surface': activeTheme.colors.surface,
+    '--app-theme-surface-alt': activeTheme.colors.surfaceAlt,
+    '--app-theme-text': activeTheme.colors.text,
+    '--app-theme-text-muted': activeTheme.colors.textMuted,
+    '--app-theme-border': activeTheme.colors.border,
+    '--app-theme-accent': activeTheme.colors.accent,
+  };
   const activeScreenId = screens.some((screen) => screen.id === selectedScreen) ? selectedScreen : screens[0]?.id ?? '';
   const selectedScreenData = screens.find((screen) => screen.id === activeScreenId);
   const selectedGeneratedScreen = generatedScreens.find((screen) => screen.id === selectedScreenData?.id);
-  const projectFiles = getProjectFiles(screens);
+  const projectFiles = buildWorkspaceProjectFiles(screens, generatedScreens, themePackage, projectTitle);
+  const activeProjectFile = projectFiles.find((file) => file.path === activeFile);
+  const activeCodeScreenId = screens.find((screen) => `screens/${screen.id}.tsx` === activeFile)?.id;
+  const visibleCode = liveCodeScreenId === activeCodeScreenId && liveCode
+    ? liveCode
+    : activeProjectFile?.content;
   const initial = userName.trim().charAt(0).toUpperCase() || 'A';
+
+  useEffect(() => {
+    if (!themePackage.themes.some((theme) => theme.id === activeThemeId)) {
+      setActiveThemeId(themePackage.defaultThemeId);
+    }
+  }, [activeThemeId, themePackage]);
 
   const runAgentAction = useCallback(async (command: AgentCommand) => {
     setIsWorking(true);
@@ -149,10 +169,11 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
         if (event.type === 'status') {
           setProgressMessage(event.message);
           setAgentState((current) => current ? { ...current, status: event.status } : {
-            version: 1,
+            version: 2,
             status: event.status,
             summary: null,
             plan: null,
+            themePackage: null,
             messages: [],
             generatedScreens: [],
             nextScreenIndex: 0,
@@ -161,7 +182,7 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
           });
           if (event.screenId) {
             setSelectedScreen(event.screenId);
-            setActiveFile(`${event.screenId}.tsx`);
+            setActiveFile(`screens/${event.screenId}.tsx`);
             setLiveCodeScreenId(event.screenId);
           }
         } else if (event.type === 'assistant-delta') {
@@ -174,7 +195,7 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
           setAgentError(event.state.error ?? '');
           setLiveAssistantText('');
           setLiveCode('');
-        } else {
+        } else if (event.type === 'error') {
           setAgentError(event.message);
         }
       };
@@ -214,6 +235,13 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
         if (!active) return;
         setAgentState(payload.state);
         setAgentError(payload.state?.error ?? '');
+        setProgressMessage(payload.state?.progressMessage ?? '');
+        if (payload.state?.liveScreenId) {
+          setSelectedScreen(payload.state.liveScreenId);
+          setActiveFile(`screens/${payload.state.liveScreenId}.tsx`);
+          setLiveCodeScreenId(payload.state.liveScreenId);
+          setLiveCode(payload.state.liveScreenCode ?? '');
+        }
         setAgentLoaded(true);
         if (!payload.state && initializedProject.current !== projectId) {
           initializedProject.current = projectId;
@@ -242,13 +270,25 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
         if (payload.state) {
           setAgentState(payload.state);
           setAgentError(payload.state.error ?? '');
+          if (!isWorking) {
+            setProgressMessage(payload.state.progressMessage ?? '');
+            if (payload.state.liveScreenId) {
+              setSelectedScreen(payload.state.liveScreenId);
+              setActiveFile(`screens/${payload.state.liveScreenId}.tsx`);
+              setLiveCodeScreenId(payload.state.liveScreenId);
+              setLiveCode(payload.state.liveScreenCode ?? '');
+            } else if (payload.state.status !== 'generating') {
+              setLiveCode('');
+              setLiveCodeScreenId('');
+            }
+          }
         }
       }).catch(() => {
         setAgentError('Connection interrupted while checking agent progress. The run may still be working.');
       });
     }, 1800);
     return () => window.clearInterval(timer);
-  }, [agentState?.status, projectId]);
+  }, [agentState?.status, isWorking, projectId]);
 
   useEffect(() => {
     if (agentState?.status !== 'awaiting_generation' || isWorking) return;
@@ -294,9 +334,6 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
   const plannedScreenCount = screens.length;
   const generatedScreenCount = generatedScreens.length;
   const currentPlanIndex = agentState?.nextScreenIndex ?? 0;
-  const activeCodeScreen = screens.find((screen) => `${screen.id}.tsx` === activeFile);
-  const activeGeneratedCode = generatedScreens.find((screen) => screen.id === activeCodeScreen?.id)?.componentCode;
-  const visibleCode = liveCodeScreenId === activeCodeScreen?.id && liveCode ? liveCode : activeGeneratedCode;
 
   return (
     <main className="workspace-page">
@@ -349,6 +386,24 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
               <section className="agent-plan-card">
                 <div className="agent-plan-heading"><span className="agent-plan-icon"><Layers3 size={13} /></span><span><strong>Screen plan</strong><small>{plannedScreenCount} screens · {canRevisePlan ? 'review the order' : isGenerating ? 'generating one at a time' : agentState.status === 'completed' ? 'components ready' : 'plan confirmed'}</small></span></div>
                 <p className="agent-plan-summary">{agentState.summary}</p>
+                <div className="agent-theme-package">
+                  <div className="agent-theme-heading"><Palette size={13} /><span><strong>{themePackage.name}</strong><small>Theme package · switch without rebuilding screens</small></span></div>
+                  <div className="agent-theme-options">
+                    {themePackage.themes.map((theme) => (
+                      <button
+                        aria-label={`Use ${theme.name} theme`}
+                        aria-pressed={activeTheme.id === theme.id}
+                        className={activeTheme.id === theme.id ? 'agent-theme-option agent-theme-option--active' : 'agent-theme-option'}
+                        key={theme.id}
+                        onClick={() => setActiveThemeId(theme.id)}
+                        type="button"
+                      >
+                        <span style={{ backgroundColor: theme.colors.primary }} />
+                        {theme.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <ol className="agent-plan-list">
                   {screens.map((screen, index) => (
                     <li key={screen.id}>
@@ -376,10 +431,18 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
           <div className="chat-footer-note"><span className={`online-dot${isWorking || isPlanning || isGenerating ? ' online-dot--working' : ''}`} />{isGenerating ? 'Generating screens one by one' : isPlanning ? 'Updating your app plan' : canRevisePlan ? 'Review your plan or ask for changes' : agentState?.status === 'completed' ? 'Your screen generation is complete' : agentState?.status === 'failed' ? 'The last step needs a retry' : 'AppForge is preparing your plan'}</div>
         </aside>
 
-        <section className="canvas-panel" aria-label="Screen canvas">
+        <section className="canvas-panel" aria-label="Screen canvas" style={themeVariables}>
           <div className="canvas-toolbar">
             <div className="canvas-heading"><span className="panel-kicker">WORKSPACE</span><h2>Canvas <span className="canvas-count">{screens.length}</span></h2></div>
             <div className="canvas-actions">
+              <label className="canvas-theme-control">
+                <Palette size={13} />
+                <span className="canvas-theme-swatch" style={{ backgroundColor: activeTheme.colors.primary }} />
+                <span className="canvas-theme-label">Theme</span>
+                <select aria-label="Canvas theme" onChange={(event) => setActiveThemeId(event.target.value)} value={activeTheme.id}>
+                  {themePackage.themes.map((theme) => <option key={theme.id} value={theme.id}>{theme.name}</option>)}
+                </select>
+              </label>
               <span className="canvas-hint"><GripVertical size={14} /> {canRevisePlan ? 'Drag to reorder' : 'Screen plan'}</span>
               <button className="canvas-icon-button" type="button" aria-label="Canvas options"><MoreHorizontal size={18} /></button>
             </div>
@@ -395,7 +458,7 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
                   className={`screen-card screen-card--planned${activeScreenId === screen.id ? ' screen-card--selected' : ''}${draggedScreen === screen.id ? ' screen-card--dragging' : ''}`}
                   draggable={canRevisePlan}
                   key={screen.id}
-                  onClick={() => { setSelectedScreen(screen.id); setActiveFile(`${screen.id}.tsx`); }}
+                  onClick={() => { setSelectedScreen(screen.id); setActiveFile(`screens/${screen.id}.tsx`); }}
                   onDragEnd={() => setDraggedScreen(null)}
                   onDragOver={(event) => event.preventDefault()}
                   onDragStart={(event) => {
@@ -423,7 +486,7 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
           <div className="canvas-statusbar"><span><span className="canvas-status-indicator" />{agentState?.status === 'completed' ? 'All screens generated' : agentState?.status === 'awaiting_confirmation' ? 'Plan ready for review' : agentState?.status === 'failed' ? 'Agent run paused' : 'Agent is working'}</span><span>{generatedScreenCount} of {plannedScreenCount} screens · iPhone 16</span></div>
         </section>
 
-        <aside className="preview-panel">
+        <aside className="preview-panel" style={themeVariables}>
           <div className="preview-topbar">
             <div className="preview-title"><span className="panel-kicker">LIVE OUTPUT</span><h2>Preview</h2></div>
             <button className="preview-device-select" type="button"><Smartphone size={14} /> iPhone 16 <ChevronDown size={13} /></button>
@@ -456,19 +519,19 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
                     const isFolder = file.type === 'folder';
                     return (
                       <button
-                        aria-current={!isFolder && activeFile === file.name ? 'page' : undefined}
-                        className={`file-tree-item${!isFolder && activeFile === file.name ? ' file-tree-item--active' : ''}`}
-                        key={`${file.name}-${file.depth}`}
+                        aria-current={!isFolder && activeFile === file.path ? 'page' : undefined}
+                        className={`file-tree-item${!isFolder && activeFile === file.path ? ' file-tree-item--active' : ''}`}
+                        key={file.path}
                         onClick={() => {
                           if (!isFolder) {
-                            setActiveFile(file.name);
+                            setActiveFile(file.path);
                             if (file.screenId) setSelectedScreen(file.screenId);
                           }
                         }}
                         style={{ paddingLeft: `${12 + file.depth * 15}px` }}
                         type="button"
                       >
-                        {isFolder ? (file.name === 'app' ? <FolderOpen size={14} /> : <Folder size={14} />) : file.type === 'json' ? <FileJson2 size={14} /> : <FileCode2 size={14} />}
+                        {isFolder ? (file.path === 'screens' || file.path === 'data' ? <FolderOpen size={14} /> : <Folder size={14} />) : file.type === 'json' ? <FileJson2 size={14} /> : <FileCode2 size={14} />}
                         <span>{file.name}</span>
                       </button>
                     );
@@ -477,23 +540,9 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
                 <div className="explorer-footer"><span>EXPO</span><span className="explorer-ready"><span /> Ready</span></div>
               </div>
               <div className="code-editor">
-                <div className="editor-tab"><FileCode2 size={13} /><span>{activeFile}</span><button type="button" aria-label="Close file"><X size={13} /></button></div>
+                <div className="editor-tab"><FileCode2 size={13} /><span>{activeProjectFile?.name ?? activeFile}</span><button type="button" aria-label="Close file"><X size={13} /></button></div>
                 <div className="editor-content">
-                  {activeFile === 'app.json' ? (
-                    <pre><code>{JSON.stringify({ expo: { name: projectTitle, slug: projectTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''), version: '1.0.0' } }, null, 2)}</code></pre>
-                  ) : activeFile === 'theme.ts' ? (
-                    <pre><code>{`export const theme = {
-  colors: {
-    primary: '#789052',
-    background: '#F8F8F2',
-    surface: '#FFFFFF',
-  },
-};`}</code></pre>
-                  ) : activeFile.endsWith('.tsx') ? (
-                    <pre><code>{visibleCode ?? '// Confirm your plan to generate this screen.'}</code></pre>
-                  ) : (
-                    <pre><code>{`import { Stack } from 'expo-router';\n\nexport default function AppLayout() {\n  return <Stack screenOptions={{ headerShown: false }} />;\n}`}</code></pre>
-                  )}
+                  <pre><code>{visibleCode ?? activeProjectFile?.content ?? '// Choose a generated project file.'}</code></pre>
                 </div>
                 <div className="editor-statusbar"><span>TypeScript React</span><span>UTF-8&nbsp; · &nbsp;Ln 1, Col 1</span></div>
               </div>
