@@ -5,25 +5,35 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Form
 import {
   ArrowDownToLine,
   ArrowUp,
+  Boxes,
   Check,
+  CheckCircle2,
   ChevronDown,
+  Cloud,
   Code2,
+  Database,
   FileCode2,
   FileJson2,
   Folder,
   FolderOpen,
   GripVertical,
+  HardDrive,
+  KeyRound,
   Layers3,
+  Mail,
   MoreHorizontal,
   Palette,
   QrCode,
+  Server,
   Share2,
   Smartphone,
   Sparkles,
   X,
+  type LucideIcon,
 } from 'lucide-react';
-import { buildWorkspaceProjectFiles } from '@/lib/generated-app-files';
-import { DEFAULT_THEME_PACKAGE, type PlannedScreen, type ProjectAgentMessage, type ProjectAgentState } from '@/lib/project-agent-types';
+import { buildWorkspaceProjectFiles, type GeneratedAppBackendConfig } from '@/lib/generated-app-files';
+import { DEFAULT_THEME_PACKAGE, type AppDataModel, type PlannedScreen, type ProjectAgentMessage, type ProjectAgentState } from '@/lib/project-agent-types';
+import { CLOUDHIKE_SERVICES, type CloudHikeService } from '@/lib/cloudhike-services';
 
 type WorkspaceClientProps = {
   projectId: string;
@@ -45,6 +55,29 @@ type AgentEvent =
   | { type: 'screen-code-delta'; screenId: string; delta: string }
   | { type: 'state'; state: ProjectAgentState }
   | { type: 'error'; message: string };
+
+type BackendSetup = {
+  services: string[];
+  status: string;
+  dataModel?: AppDataModel | null;
+  authUrl?: string | null;
+  authPublishableKey?: string | null;
+  apiBaseUrl?: string | null;
+  runtimeError?: string | null;
+};
+
+const BACKEND_SERVICE_DETAILS: Record<CloudHikeService, { title: string; description: string; icon: LucideIcon }> = {
+  postgres: { title: 'Postgres database', description: 'Store and query app data.', icon: Database },
+  auth: { title: 'Authentication', description: 'Manage user accounts and sign-in.', icon: KeyRound },
+  storage: { title: 'File storage', description: 'Store user uploads and app assets.', icon: HardDrive },
+  redis: { title: 'Redis', description: 'Add fast caching and queues.', icon: Boxes },
+  jobs: { title: 'Background jobs', description: 'Run work outside app requests.', icon: Server },
+  email: { title: 'Email', description: 'Send transactional messages.', icon: Mail },
+};
+
+function isCloudHikeService(value: string): value is CloudHikeService {
+  return CLOUDHIKE_SERVICES.some((service) => service === value);
+}
 
 type CanvasThemeVariables = CSSProperties & {
   '--app-theme-primary': string;
@@ -90,6 +123,13 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
   const [activeThemeId, setActiveThemeId] = useState(DEFAULT_THEME_PACKAGE.defaultThemeId);
   const [draggedScreen, setDraggedScreen] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(false);
+  const [showBackendDialog, setShowBackendDialog] = useState(false);
+  const [backendConnected, setBackendConnected] = useState(false);
+  const [backendSetup, setBackendSetup] = useState<BackendSetup | null>(null);
+  const [backendServices, setBackendServices] = useState<CloudHikeService[]>(['postgres', 'auth', 'storage']);
+  const [backendWorking, setBackendWorking] = useState(false);
+  const [backendError, setBackendError] = useState('');
+  const [headerNotice, setHeaderNotice] = useState('');
   const [agentState, setAgentState] = useState<ProjectAgentState | null>(null);
   const [agentLoaded, setAgentLoaded] = useState(false);
   const [isWorking, setIsWorking] = useState(false);
@@ -101,6 +141,7 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
   const [agentError, setAgentError] = useState('');
   const initializedProject = useRef<string | null>(null);
   const automaticScreenIndex = useRef<number | null>(null);
+  const exportMenuRef = useRef<HTMLDetailsElement>(null);
 
   const screens = agentState?.plan ?? [];
   const generatedScreens = agentState?.generatedScreens ?? [];
@@ -122,19 +163,67 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
   const activeScreenId = screens.some((screen) => screen.id === selectedScreen) ? selectedScreen : screens[0]?.id ?? '';
   const selectedScreenData = screens.find((screen) => screen.id === activeScreenId);
   const selectedGeneratedScreen = generatedScreens.find((screen) => screen.id === selectedScreenData?.id);
-  const projectFiles = buildWorkspaceProjectFiles(screens, generatedScreens, themePackage, projectTitle);
+  const generatedBackendConfig: GeneratedAppBackendConfig | undefined = (
+    backendSetup?.status === 'ready'
+    && backendSetup.dataModel
+    && backendSetup.authUrl
+    && backendSetup.authPublishableKey
+    && backendSetup.apiBaseUrl
+  ) ? {
+    projectId,
+    dataModel: backendSetup.dataModel,
+    authUrl: backendSetup.authUrl,
+    authPublishableKey: backendSetup.authPublishableKey,
+    apiBaseUrl: backendSetup.apiBaseUrl,
+  } : undefined;
+  const projectFiles = buildWorkspaceProjectFiles(screens, generatedScreens, themePackage, projectTitle, generatedBackendConfig);
   const activeProjectFile = projectFiles.find((file) => file.path === activeFile);
   const activeCodeScreenId = screens.find((screen) => `screens/${screen.id}.tsx` === activeFile)?.id;
   const visibleCode = liveCodeScreenId === activeCodeScreenId && liveCode
     ? liveCode
     : activeProjectFile?.content;
   const initial = userName.trim().charAt(0).toUpperCase() || 'A';
+  const backendBadgeText = !backendSetup
+    ? 'CloudHike Account Connected'
+    : backendSetup.status === 'ready'
+      ? 'CloudHike Backend Connected'
+      : backendSetup.status === 'failed'
+        ? 'CloudHike Setup Needs Attention'
+        : 'CloudHike Backend Provisioning';
 
   useEffect(() => {
     if (!themePackage.themes.some((theme) => theme.id === activeThemeId)) {
       setActiveThemeId(themePackage.defaultThemeId);
     }
   }, [activeThemeId, themePackage]);
+
+  const loadBackendStatus = useCallback(async (isCurrent: () => boolean = () => true) => {
+    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/backend`, {
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    const payload = await response.json() as { connected?: boolean; setup?: BackendSetup | null; error?: string };
+    if (!response.ok) throw new Error(payload.error || 'Could not load CloudHike backend status.');
+    if (!isCurrent()) return;
+    setBackendError(payload.setup?.runtimeError ?? '');
+    setBackendConnected(Boolean(payload.connected));
+    setBackendSetup(payload.setup ?? null);
+    if (payload.setup?.services.length) setBackendServices(payload.setup.services.filter(isCloudHikeService));
+  }, [projectId]);
+
+  useEffect(() => {
+    let active = true;
+    void loadBackendStatus(() => active).catch((error: unknown) => {
+      if (active) setBackendError(error instanceof Error ? error.message : 'Could not load CloudHike backend status.');
+    });
+    return () => { active = false; };
+  }, [loadBackendStatus]);
+
+  useEffect(() => {
+    const result = new URLSearchParams(window.location.search).get('backend');
+    if (result === 'connected') setHeaderNotice('CloudHike account connected.');
+    if (result === 'error') setHeaderNotice('CloudHike connection was not completed. Please try again.');
+  }, []);
 
   const runAgentAction = useCallback(async (command: AgentCommand) => {
     setIsWorking(true);
@@ -328,6 +417,69 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
     void runAgentAction({ action: 'message', message });
   }
 
+  async function copyWorkspaceLink() {
+    try {
+      const shareUrl = new URL(window.location.href);
+      shareUrl.searchParams.delete('backend');
+      await navigator.clipboard.writeText(shareUrl.toString());
+      setHeaderNotice('Workspace link copied.');
+    } catch {
+      setHeaderNotice('Could not copy the workspace link. Check your browser permissions.');
+    } finally {
+      if (exportMenuRef.current) exportMenuRef.current.open = false;
+    }
+  }
+
+  function exportProjectFiles() {
+    const files = projectFiles
+      .filter((file) => file.type !== 'folder')
+      .map(({ path, content }) => ({ path, content }));
+    const blob = new Blob([JSON.stringify({ project: projectTitle, files }, null, 2)], { type: 'application/json' });
+    const objectUrl = URL.createObjectURL(blob);
+    const downloadLink = document.createElement('a');
+    downloadLink.href = objectUrl;
+    downloadLink.download = `${projectTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'appforge-project'}.json`;
+    downloadLink.click();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    setHeaderNotice('Project source exported as JSON.');
+    if (exportMenuRef.current) exportMenuRef.current.open = false;
+  }
+
+  async function provisionBackend(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBackendWorking(true);
+    setBackendError('');
+    try {
+      const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/backend/provision`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ services: backendServices }),
+      });
+      const payload = await response.json() as { services?: string[]; status?: string; error?: string };
+      if (!response.ok) throw new Error(payload.error || 'CloudHike backend setup could not be completed.');
+      setBackendSetup({ services: payload.services ?? backendServices, status: payload.status ?? 'provisioning' });
+      if (payload.services) setBackendServices(payload.services.filter(isCloudHikeService));
+      setHeaderNotice('CloudHike backend setup updated.');
+      try {
+        await loadBackendStatus();
+      } catch (error) {
+        setBackendError(error instanceof Error ? error.message : 'CloudHike services were configured, but their status could not be refreshed.');
+      }
+    } catch (error) {
+      setBackendSetup((current) => current ? { ...current, status: 'failed' } : current);
+      setBackendError(error instanceof Error ? error.message : 'CloudHike backend setup could not be completed.');
+    } finally {
+      setBackendWorking(false);
+    }
+  }
+
+  function toggleBackendService(service: CloudHikeService) {
+    setBackendServices((current) => current.includes(service)
+      ? current.filter((item) => item !== service)
+      : [...current, service]);
+  }
+
   const canRevisePlan = agentState?.status === 'awaiting_confirmation';
   const isGenerating = agentState?.status === 'generating' || agentState?.status === 'awaiting_generation';
   const isPlanning = agentState?.status === 'planning';
@@ -348,12 +500,27 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
           <ChevronDown size={14} />
         </div>
         <div className="workspace-header-actions">
+          {backendConnected && <span aria-label={backendBadgeText} className={`backend-connected-badge${backendSetup?.status === 'failed' ? ' backend-connected-badge--error' : ''}`} title={backendBadgeText}>{backendSetup?.status === 'failed' ? <X size={13} /> : <CheckCircle2 size={13} />}<span>{backendBadgeText}</span></span>}
           <span className="workspace-save-status"><span /> Saved</span>
-          <button className="workspace-action workspace-action--share" type="button"><Share2 size={15} /><span>Share</span></button>
-          <button className="workspace-action workspace-action--export" type="button"><ArrowDownToLine size={15} /><span>Export</span></button>
+          {backendConnected ? (
+            <button className="workspace-action workspace-action--backend" onClick={() => setShowBackendDialog(true)} type="button"><Cloud size={15} /><span>Backend</span></button>
+          ) : (
+            <form action="/api/cloudhike/connect" className="workspace-connect-form" method="post">
+              <input name="projectId" type="hidden" value={projectId} />
+              <button className="workspace-action workspace-action--backend" type="submit"><Cloud size={15} /><span>Connect Backend</span></button>
+            </form>
+          )}
+          <details className="workspace-export-menu" ref={exportMenuRef}>
+            <summary className="workspace-action workspace-action--export"><ArrowDownToLine size={15} /><span>Export</span><ChevronDown size={13} /></summary>
+            <div className="workspace-export-menu-items" role="menu">
+              <button onClick={() => void copyWorkspaceLink()} role="menuitem" type="button"><Share2 size={14} /><span><strong>Share workspace</strong><small>Copy the workspace link</small></span></button>
+              <button onClick={exportProjectFiles} role="menuitem" type="button"><ArrowDownToLine size={14} /><span><strong>Export source</strong><small>Download generated files as JSON</small></span></button>
+            </div>
+          </details>
           <button className="workspace-user-avatar" type="button" aria-label={`Account for ${userName}`}>{initial}</button>
         </div>
       </header>
+      {headerNotice && <div aria-live="polite" className="workspace-header-notice" role="status">{headerNotice}<button aria-label="Dismiss message" onClick={() => setHeaderNotice('')} type="button"><X size={12} /></button></div>}
 
       <div className="workspace-body">
         <aside className="chat-panel">
@@ -569,6 +736,71 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
             </div>
             <span className="qr-note"><span className="expo-status-dot" /> Waiting for a development build</span>
             <button className="qr-done-button" onClick={() => setShowQr(false)} type="button">Done</button>
+          </section>
+        </div>
+      )}
+      {showBackendDialog && (
+        <div className="backend-overlay" onClick={() => { if (!backendWorking) setShowBackendDialog(false); }}>
+          <section
+            aria-labelledby="backend-dialog-title"
+            aria-modal="true"
+            className="backend-dialog"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+          >
+            <button aria-label="Close backend settings" className="qr-close" disabled={backendWorking} onClick={() => setShowBackendDialog(false)} type="button"><X size={18} /></button>
+            <span className="backend-dialog-icon"><Cloud size={20} /></span>
+            <span className="panel-kicker">CLOUDHIKE.DEV</span>
+            <h2 id="backend-dialog-title">Connect your app backend</h2>
+            <p className="backend-dialog-intro">Choose the CloudHike services this app needs. Nothing is deployed until you confirm; usage is subject to your CloudHike plan.</p>
+            <div className="backend-connection-status"><CheckCircle2 size={15} /><span><strong>CloudHike account connected</strong><small>Service credentials stay encrypted on the server.</small></span></div>
+            {backendSetup && (
+              <div className={`backend-setup-status backend-setup-status--${backendSetup.status}`}>
+                <span className="backend-setup-dot" />
+                {backendSetup.status === 'ready' ? 'Selected backend services are ready.' : backendSetup.status === 'failed' ? 'The last setup attempt needs attention.' : 'Backend services are provisioning.'}
+              </div>
+            )}
+            {backendSetup?.status === 'ready' && backendSetup.dataModel?.tables.length ? (
+              <div className="backend-schema-preview">
+                <strong>App data tables</strong>
+                {backendSetup.dataModel.tables.map((table) => (
+                  <div className="backend-schema-table" key={table.id}>
+                    <span>{table.name}</span>
+                    <small>{table.fields.map((field) => field.name).join(' · ')}</small>
+                  </div>
+                ))}
+                <small>Records are stored in separate, user-scoped Postgres tables.</small>
+              </div>
+            ) : null}
+            <form onSubmit={(event) => void provisionBackend(event)}>
+              <fieldset className="backend-service-list" disabled={backendWorking}>
+                <legend>Services for this app</legend>
+                {CLOUDHIKE_SERVICES.map((service) => {
+                  const detail = BACKEND_SERVICE_DETAILS[service];
+                  const Icon = detail.icon;
+                  return (
+                    <label className="backend-service-option" key={service}>
+                      <input
+                        checked={backendServices.includes(service)}
+                        disabled={backendWorking || Boolean(backendSetup?.services.includes(service))}
+                        onChange={() => toggleBackendService(service)}
+                        type="checkbox"
+                      />
+                      <span className="backend-service-icon"><Icon size={15} /></span>
+                      <span className="backend-service-copy"><strong>{detail.title}</strong><small>{detail.description}</small></span>
+                    </label>
+                  );
+                })}
+              </fieldset>
+              <p className="backend-service-note">Deployed services cannot be removed here. CloudHike usage is subject to your plan and billing limits.</p>
+              {backendError && <p className="backend-error" role="alert">{backendError}</p>}
+              <div className="backend-dialog-actions">
+                <button className="backend-cancel-button" disabled={backendWorking} onClick={() => setShowBackendDialog(false)} type="button">Cancel</button>
+                <button className="backend-submit-button" disabled={backendWorking || backendServices.length === 0} type="submit">
+                  {backendWorking ? <><span className="agent-spinner" /> Configuring…</> : <><Check size={14} /> {backendSetup ? 'Apply service changes' : 'Deploy selected services'}</>}
+                </button>
+              </div>
+            </form>
           </section>
         </div>
       )}

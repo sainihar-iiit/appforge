@@ -5,6 +5,7 @@ import type { Agent, AgentOutputType } from '@openai/agents';
 import { z } from 'zod';
 import { db } from '@/db';
 import { projects } from '@/db/schema';
+import { validateAppDataModel } from '@/lib/app-data-model';
 import {
   getCloudHikeScreenRun,
   getScreenGenerationWorkerUrl,
@@ -71,6 +72,7 @@ function createInitialState(): ProjectAgentState {
     status: 'planning',
     summary: null,
     plan: null,
+    dataModel: null,
     themePackage: null,
     messages: [],
     generatedScreens: [],
@@ -229,7 +231,7 @@ ${prompt}
 </project_brief>
 
 <current_plan>
-${JSON.stringify({ summary: state.summary, screens: state.plan, themePackage: state.themePackage ?? null })}
+${JSON.stringify({ summary: state.summary, screens: state.plan, dataModel: state.dataModel ?? null, themePackage: state.themePackage ?? null })}
 </current_plan>
 
 <recent_conversation>
@@ -265,6 +267,7 @@ async function runPlanning(
       !parsed.success
       || !validatePlanScreens(parsed.data.screens)
       || !validateThemePackage(parsed.data.themePackage)
+      || !validateAppDataModel(parsed.data.dataModel)
     ) {
       throw new Error('The AI agent returned an invalid screen plan.');
     }
@@ -275,6 +278,7 @@ async function runPlanning(
       status: 'awaiting_confirmation',
       summary: parsed.data.summary,
       plan: parsed.data.screens,
+      dataModel: parsed.data.dataModel,
       themePackage: parsed.data.themePackage,
       messages: [...state.messages, createMessage('assistant', parsed.data.assistantMessage)],
       error: null,
@@ -302,6 +306,7 @@ function screenInput(
   prompt: string,
   summary: string,
   plan: PlannedScreen[],
+  dataModel: ProjectAgentState['dataModel'],
   themePackage: ProjectAgentState['themePackage'],
   screen: PlannedScreen,
 ) {
@@ -312,18 +317,23 @@ ${prompt}
 </original_app_request>
 
 <confirmed_app_plan>
-${JSON.stringify({ summary, screens: plan })}
+${JSON.stringify({ summary, screens: plan, dataModel: dataModel ?? null })}
 </confirmed_app_plan>
 
 <shared_theme_package>
 ${JSON.stringify(themePackage)}
 </shared_theme_package>
 
+<relational_data_model>
+${JSON.stringify(dataModel ?? null)}
+</relational_data_model>
+
 <generated_app_contract>
 - The file is screens/${screen.id}.tsx.
 - App.tsx registers all planned ids and provides AppScreenProps from ../types.
 - The configured screen limit is ${APP_SCREEN_LIMIT}; this generation request implements only the current planned screen.
-- Use AppDataProvider from ../data/AppDataProvider for persistent data via collection-based get/list/set/remove calls; it currently uses local AsyncStorage behind an adapter whose default backend target is CloudHike.
+- Use AppDataProvider from ../data/AppDataProvider for persistent data via collection-based get/list/set/remove calls.
+- Use only the exact table ids and fields in the confirmed data model below. Collection names must be table ids; never put an entire app dataset or nested records into one JSON record.
 - Use the shared runtime ThemeProvider from ../theme. Theme changes update tokens without regenerating screens.
 - Every navigation id must exist in the confirmed plan. Unknown ids are handled by the app shell with a missing-screen message.
 - Stable testID values and the editableElements manifest are reserved for future canvas element selection and inline editing.
@@ -433,7 +443,7 @@ async function runScreenGeneration(
       request,
       send,
       createScreenAgent(),
-      screenInput(prompt, state.summary ?? '', plan, themePackage, plannedScreen),
+      screenInput(prompt, state.summary ?? '', plan, state.dataModel, themePackage, plannedScreen),
       'componentCode',
       plannedScreen.id,
     );
