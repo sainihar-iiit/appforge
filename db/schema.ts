@@ -1,5 +1,5 @@
 import { integer, jsonb, pgTable, serial, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
-import type { ProjectAgentState } from "@/lib/project-agent-types";
+import type { AppDataModel, ProjectAgentState } from "@/lib/project-agent-types";
 
 export const appUsers = pgTable("app_users", {
   id: text("id").primaryKey(),
@@ -26,6 +26,30 @@ export const projects = pgTable("projects", {
   status: text("status").notNull().default("created"),
   agentState: jsonb("agent_state").$type<ProjectAgentState | null>(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const cloudHikeConnections = pgTable("cloudhike_connections", {
+  userId: text("user_id").primaryKey().references(() => appUsers.id, { onDelete: "cascade" }),
+  encryptedAccessToken: text("encrypted_access_token").notNull(),
+  accessTokenIv: text("access_token_iv").notNull(),
+  accessTokenTag: text("access_token_tag").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const projectBackends = pgTable("project_backends", {
+  projectId: text("project_id").primaryKey().references(() => projects.id, { onDelete: "cascade" }),
+  userId: text("user_id").notNull().references(() => appUsers.id, { onDelete: "cascade" }),
+  cloudHikeProjectId: text("cloudhike_project_id").notNull(),
+  services: jsonb("services").$type<string[]>().notNull().default([]),
+  dataModel: jsonb("data_model").$type<AppDataModel | null>(),
+  encryptedDatabaseUrl: text("encrypted_database_url"),
+  databaseUrlIv: text("database_url_iv"),
+  databaseUrlTag: text("database_url_tag"),
+  authUrl: text("auth_url"),
+  authPublishableKey: text("auth_publishable_key"),
+  status: text("status").notNull().default("provisioning"),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
 

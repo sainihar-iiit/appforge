@@ -49,6 +49,27 @@ export type AppThemePackage = {
   themes: AppThemeOption[];
 };
 
+export type AppDataFieldType = 'text' | 'integer' | 'decimal' | 'boolean' | 'date' | 'timestamp';
+
+export type AppDataField = {
+  name: string;
+  type: AppDataFieldType;
+  required: boolean;
+  uniqueWithinUser: boolean;
+  referencesTableId: string | null;
+};
+
+export type AppDataTable = {
+  id: string;
+  name: string;
+  description: string;
+  fields: AppDataField[];
+};
+
+export type AppDataModel = {
+  tables: AppDataTable[];
+};
+
 export type EditableElement = {
   id: string;
   label: string;
@@ -140,6 +161,7 @@ export type ProjectAgentState = {
   status: ProjectAgentStatus;
   summary: string | null;
   plan: PlannedScreen[] | null;
+  dataModel?: AppDataModel | null;
   themePackage?: AppThemePackage | null;
   messages: ProjectAgentMessage[];
   generatedScreens: GeneratedScreen[];
