@@ -21,5 +21,5 @@ export default async function WorkspacePage({ params }: WorkspacePageProps) {
   )).limit(1);
   if (!project) notFound();
 
-  return <WorkspaceClient projectTitle={project.title} projectPrompt={project.prompt} userName={authenticated.identity.name} />;
+  return <WorkspaceClient projectId={project.id} projectTitle={project.title} projectPrompt={project.prompt} userName={authenticated.identity.name} />;
 }

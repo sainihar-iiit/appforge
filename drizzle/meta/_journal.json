@@ -15,6 +15,13 @@
       "when": 1798298437264,
       "tag": "0001_little_korath",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798349401103,
+      "tag": "0002_project_agent_state",
+      "breakpoints": true
     }
   ]
 }

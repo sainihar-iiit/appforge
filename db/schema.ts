@@ -1,4 +1,5 @@
-import { integer, pgTable, serial, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
+import { integer, jsonb, pgTable, serial, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
+import type { ProjectAgentState } from "@/lib/project-agent-types";
 
 export const appUsers = pgTable("app_users", {
   id: text("id").primaryKey(),
@@ -23,6 +24,7 @@ export const projects = pgTable("projects", {
   title: text("title").notNull(),
   prompt: text("prompt").notNull(),
   status: text("status").notNull().default("created"),
+  agentState: jsonb("agent_state").$type<ProjectAgentState | null>(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
