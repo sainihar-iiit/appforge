@@ -6,6 +6,8 @@ import { z } from 'zod';
 import { db } from '@/db';
 import { projects } from '@/db/schema';
 import { validateAppDataModel } from '@/lib/app-data-model';
+import { applyExpoPreviewOverrides } from '@/lib/expo-preview-source';
+import { ImageKitError, isProjectImageKitAssetUrl } from '@/lib/imagekit';
 import {
   getCloudHikeScreenRun,
   getScreenGenerationWorkerUrl,
@@ -89,6 +91,7 @@ const commandSchema = z.discriminatedUnion('action', [
       borderWidth: z.number().min(0).max(20).optional(),
       borderRadius: z.number().min(0).max(120).optional(),
       opacity: z.number().min(0).max(1).optional(),
+      imageUrl: z.string().url().max(2048).optional(),
     }).strict().refine((value) => Object.keys(value).length > 0),
   }),
 ]);
@@ -372,7 +375,7 @@ ${JSON.stringify(dataModel ?? null)}
 - Use only the exact table ids and fields in the confirmed data model below. Collection names must be table ids; never put an entire app dataset or nested records into one JSON record.
 - Use the shared runtime ThemeProvider from ../theme. Theme changes update tokens without regenerating screens.
 - Every navigation id must exist in the confirmed plan. Unknown ids are handled by the app shell with a missing-screen message.
-- Stable testID values and the editableElements manifest are reserved for future canvas element selection and inline editing.
+- Stable testID values and the editableElements manifest are used by AppForge's inline editor. Keep each image entry attached to a React Native Image or ImageBackground component.
 </generated_app_contract>
 
 <screen_to_implement>
@@ -461,9 +464,16 @@ async function runGeneratedScreenEdit(
       throw new Error(`The AI agent returned invalid changes for ${targetLabel}.`);
     }
 
+    const imageOverrides: Record<string, EditableElementOverrides> = {};
+    for (const [id, overrides] of Object.entries(state.elementOverrides?.[screenId] ?? {})) {
+      if (overrides.imageUrl) imageOverrides[id] = { imageUrl: overrides.imageUrl };
+    }
+    const componentCode = Object.keys(imageOverrides).length
+      ? applyExpoPreviewOverrides(parsed.data.componentCode, screenId, imageOverrides)
+      : parsed.data.componentCode;
     const updatedScreen: GeneratedScreen = {
       ...generatedScreen,
-      componentCode: parsed.data.componentCode,
+      componentCode,
       navigationTargets: parsed.data.navigationTargets,
       editableElements: parsed.data.editableElements,
       generatedAt: new Date().toISOString(),
@@ -1127,13 +1137,46 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
   if (command.action === 'save-element') {
     const generatedScreen = currentState.generatedScreens.find((screen) => screen.id === command.screenId);
     const element = generatedScreen?.editableElements?.find((item) => item.id === command.elementId);
-    if (currentState.status !== 'completed' || !element) {
+    if (currentState.status !== 'completed' || !generatedScreen || !element) {
       return NextResponse.json({ error: 'Select an editable component from a completed screen.' }, { status: 409 });
+    }
+    if (command.overrides.imageUrl !== undefined) {
+      if (element.elementType !== 'image') {
+        return NextResponse.json({ error: 'Only image components can use an image URL.' }, { status: 400 });
+      }
+      try {
+        if (!isProjectImageKitAssetUrl(command.overrides.imageUrl, projectId, command.screenId, command.elementId)) {
+          return NextResponse.json({ error: 'Choose an image managed by ImageKit for this component.' }, { status: 400 });
+        }
+      } catch (error) {
+        if (error instanceof ImageKitError) {
+          return NextResponse.json({ error: error.message }, { status: error.statusCode });
+        }
+        throw error;
+      }
     }
     const previousOverrides = currentState.elementOverrides?.[command.screenId]?.[command.elementId] ?? {};
     const elementOverrides: EditableElementOverrides = { ...previousOverrides, ...command.overrides };
+    let generatedScreens = currentState.generatedScreens;
+    if (command.overrides.imageUrl !== undefined) {
+      try {
+        const componentCode = applyExpoPreviewOverrides(
+          generatedScreen.componentCode,
+          generatedScreen.id,
+          { [element.id]: { imageUrl: elementOverrides.imageUrl } },
+        );
+        generatedScreens = currentState.generatedScreens.map((screen) => screen.id === generatedScreen.id
+          ? { ...screen, componentCode }
+          : screen);
+      } catch (error) {
+        return NextResponse.json({
+          error: error instanceof Error ? error.message : 'The selected image component could not be updated.',
+        }, { status: 422 });
+      }
+    }
     const nextState: ProjectAgentState = {
       ...currentState,
+      generatedScreens,
       elementOverrides: {
         ...currentState.elementOverrides,
         [command.screenId]: {

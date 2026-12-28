@@ -109,6 +109,10 @@ type InlineEditPosition = { top: number; left: number };
 type ElementSave = { screenId: string; elementId: string; overrides: EditableElementOverrides };
 type ExpoPreviewStatus = 'idle' | 'unavailable' | 'starting' | 'ready' | 'error';
 type ExpoPreview = { status: ExpoPreviewStatus; url: string | null; message: string };
+type ImageEditRequest =
+  | { action: 'replace'; file: File }
+  | { action: 'generate'; prompt: string }
+  | { action: 'transform'; prompt: string; operation: 'edit' | 'change-background'; sourceUrl: string };
 
 const INLINE_EDIT_CATEGORIES: { id: InlineEditCategory; label: string; icon: LucideIcon }[] = [
   { id: 'content', label: 'Text', icon: Type },
@@ -269,19 +273,25 @@ function ScreenArtwork({
         style={{ ...defaultStyle, ...getElementOverrideStyle(elementOverrides) }}
         tabIndex={editMode ? 0 : undefined}
       >
-        {elementOverrides.text ?? fallback}
+        {element.elementType === 'image' && elementOverrides.imageUrl
+          ? <img alt={element.label} className="generated-art-image-preview" src={elementOverrides.imageUrl} />
+          : elementOverrides.text ?? fallback}
       </div>
     );
   }
 
   const remainingElements = editableElements.filter((element) => !usedElementIds.has(element.id));
   const featureImage = imageElement
-    ? renderTarget(imageElement, 'generated-art-feature-mark', <Brush size={12} />)
+    ? renderTarget(
+      imageElement,
+      `generated-art-feature-mark${overrides[imageElement.id]?.imageUrl ? ' generated-art-feature-mark--image' : ''}`,
+      <Brush size={12} />,
+    )
     : <span className="generated-art-feature-mark"><Layers3 size={12} /></span>;
   const renderExtraElement = (element: EditableElement) => {
     const elementOverrides = overrides[element.id] ?? {};
     const previewText = elementOverrides.text ?? element.label;
-    const componentClass = `generated-art-extra generated-art-extra--${element.elementType}`;
+    const componentClass = `generated-art-extra generated-art-extra--${element.elementType}${element.elementType === 'image' && elementOverrides.imageUrl ? ' generated-art-extra--image-preview' : ''}`;
     return (
       <div
         aria-label={editMode ? `Select ${element.label}` : undefined}
@@ -300,9 +310,13 @@ function ScreenArtwork({
         style={getElementOverrideStyle(elementOverrides)}
         tabIndex={editMode ? 0 : undefined}
       >
-        {element.elementType === 'input' && <span className="generated-art-input-indicator" />}
-        {element.elementType === 'image' && <span className="generated-art-image-indicator"><Brush size={10} /></span>}
-        <span>{previewText}</span>
+        {element.elementType === 'image' && elementOverrides.imageUrl
+          ? <img alt={element.label} className="generated-art-image-preview" src={elementOverrides.imageUrl} />
+          : <>
+            {element.elementType === 'input' && <span className="generated-art-input-indicator" />}
+            {element.elementType === 'image' && <span className="generated-art-image-indicator"><Brush size={10} /></span>}
+            <span>{previewText}</span>
+          </>}
       </div>
     );
   };
@@ -387,6 +401,8 @@ type InlineEditPopoverProps = {
   onChange: (overrides: EditableElementOverrides) => void;
   onClose: () => void;
   onEditWithAI: () => void;
+  imageUrl?: string;
+  onImageAction: (request: ImageEditRequest) => Promise<string>;
 };
 
 function InlineEditPopover({
@@ -402,8 +418,28 @@ function InlineEditPopover({
   onChange,
   onClose,
   onEditWithAI,
+  imageUrl,
+  onImageAction,
 }: InlineEditPopoverProps) {
   const supportsText = ['text', 'button', 'input'].includes(element.elementType);
+  const isImage = element.elementType === 'image';
+  const [imageTool, setImageTool] = useState<'replace' | 'generate' | 'transform'>('replace');
+  const [imagePrompt, setImagePrompt] = useState('');
+  const [imageOperation, setImageOperation] = useState<'edit' | 'change-background'>('edit');
+  const [imageBusy, setImageBusy] = useState(false);
+  const [imageError, setImageError] = useState('');
+  const runImageAction = async (request: ImageEditRequest) => {
+    setImageBusy(true);
+    setImageError('');
+    try {
+      const nextImageUrl = await onImageAction(request);
+      onChange({ imageUrl: nextImageUrl });
+    } catch (error) {
+      setImageError(error instanceof Error ? error.message : 'ImageKit could not update this image.');
+    } finally {
+      setImageBusy(false);
+    }
+  };
   const updateNumber = (key: keyof EditableElementOverrides, value: string, min: number, max: number) => {
     const numericValue = Number(value);
     if (value === '' || !Number.isFinite(numericValue) || numericValue < min || numericValue > max) return;
@@ -490,6 +526,23 @@ function InlineEditPopover({
         <button aria-pressed={!advanced} className={!advanced ? 'is-active' : ''} onClick={() => onAdvancedChange(false)} type="button"><Pencil size={12} /> Quick edit</button>
         <button aria-pressed={advanced} className={advanced ? 'is-active' : ''} onClick={() => onAdvancedChange(true)} type="button"><SlidersHorizontal size={12} /> Advanced edit</button>
       </div>
+      {isImage && (
+        <nav aria-label="Image editing actions" className="inline-edit-image-tools">
+          {([
+            ['replace', 'Replace image', Brush],
+            ['generate', 'Generate with AI', Sparkles],
+            ['transform', 'Transform image', Layers],
+          ] as const).map(([tool, label, Icon]) => (
+            <button
+              aria-pressed={imageTool === tool}
+              className={imageTool === tool ? 'is-active' : ''}
+              key={tool}
+              onClick={() => { setImageTool(tool); setImageError(''); }}
+              type="button"
+            ><Icon size={13} /><span>{label}</span></button>
+          ))}
+        </nav>
+      )}
       {advanced && (
         <nav aria-label="Component properties" className="inline-edit-categories">
           {INLINE_EDIT_CATEGORIES.map(({ id, label, icon: Icon }) => (
@@ -506,8 +559,85 @@ function InlineEditPopover({
         </nav>
       )}
       <div className="inline-edit-properties">
+        {isImage && (
+          <section aria-label="ImageKit image editor" className="inline-edit-image-panel">
+            <div className="inline-edit-image-current">
+              <span className="panel-kicker">CURRENT IMAGE</span>
+              {imageUrl
+                ? <img alt={element.label} src={imageUrl} />
+                : <div className="inline-edit-image-empty"><Brush size={15} /><span>No image attached yet</span></div>}
+            </div>
+            {imageTool === 'replace' ? (
+              <label className="inline-edit-image-upload">
+                <Brush size={14} />
+                <span>Choose an image to upload to ImageKit</span>
+                <small>JPEG, PNG, WebP, GIF, or AVIF · up to 8 MB</small>
+                <input
+                  accept="image/jpeg,image/png,image/webp,image/gif,image/avif"
+                  disabled={imageBusy}
+                  onChange={(event) => {
+                    const file = event.currentTarget.files?.[0];
+                    event.currentTarget.value = '';
+                    if (file) void runImageAction({ action: 'replace', file });
+                  }}
+                  type="file"
+                />
+              </label>
+            ) : (
+              <div className="inline-edit-image-prompt">
+                {imageTool === 'transform' && (
+                  <div aria-label="Transformation type" className="inline-edit-image-operation" role="group">
+                    <button
+                      aria-pressed={imageOperation === 'edit'}
+                      className={imageOperation === 'edit' ? 'is-active' : ''}
+                      onClick={() => setImageOperation('edit')}
+                      type="button"
+                    >Edit image</button>
+                    <button
+                      aria-pressed={imageOperation === 'change-background'}
+                      className={imageOperation === 'change-background' ? 'is-active' : ''}
+                      onClick={() => setImageOperation('change-background')}
+                      type="button"
+                    >Change background</button>
+                  </div>
+                )}
+                <label>
+                  <span>{imageTool === 'generate' ? 'Describe the image to generate' : 'Describe how to transform this image'}</span>
+                  <textarea
+                    maxLength={600}
+                    onChange={(event) => setImagePrompt(event.target.value)}
+                    placeholder={imageTool === 'generate' ? 'A warm, editorial photo of…' : 'Make the lighting softer and…'}
+                    value={imagePrompt}
+                  />
+                </label>
+                {imageTool === 'transform' && !imageUrl && (
+                  <small className="inline-edit-image-hint">Replace or generate an image before transforming it.</small>
+                )}
+                <button
+                  className="inline-edit-image-submit"
+                  disabled={imageBusy || imagePrompt.trim().length < 3 || (imageTool === 'transform' && !imageUrl)}
+                  onClick={() => {
+                    if (imageTool === 'generate') {
+                      void runImageAction({ action: 'generate', prompt: imagePrompt.trim() });
+                    } else if (imageUrl) {
+                      void runImageAction({
+                        action: 'transform',
+                        prompt: imagePrompt.trim(),
+                        operation: imageOperation,
+                        sourceUrl: imageUrl,
+                      });
+                    }
+                  }}
+                  type="button"
+                >{imageTool === 'generate' ? <><Sparkles size={13} /> Generate AI image</> : <><Layers size={13} /> Apply transformation</>}</button>
+              </div>
+            )}
+            {imageBusy && <div className="inline-edit-image-status" role="status"><span className="agent-spinner" /> ImageKit is updating your image…</div>}
+            {imageError && <p className="inline-edit-image-error" role="alert">{imageError}</p>}
+          </section>
+        )}
         {!advanced ? (
-          <>
+          isImage ? null : <>
             {supportsText && textField}
             <div className="inline-edit-field-row">
               {colorField('color', 'Text color', '#30362c')}
@@ -516,7 +646,7 @@ function InlineEditPopover({
             {numberField('fontSize', 'Font size', overrides.fontSize ?? defaults.fontSize, 14, 8, 80)}
           </>
         ) : category === 'content' ? (
-          <>
+          isImage ? null : <>
             {supportsText && textField}
             <div className="inline-edit-property-section">
               <h3><Type size={13} /> Typography</h3>
@@ -556,7 +686,7 @@ function InlineEditPopover({
                 {colorField('backgroundColor', 'Background', '#ffffff')}
               </div>
             </div>
-            <div className="inline-edit-property-section">
+            {!isImage && <div className="inline-edit-property-section">
               <h3><Type size={13} /> Typography</h3>
               <div className="inline-edit-field-row">
                 {numberField('fontSize', 'Font size', overrides.fontSize ?? defaults.fontSize, 14, 8, 80)}
@@ -583,7 +713,7 @@ function InlineEditPopover({
                   ><Icon size={14} /></button>
                 ))}
               </div>
-            </div>
+            </div>}
           </>
         ) : category === 'layout' ? (
           <>
@@ -816,6 +946,37 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
     if (elementSaveTimer.current !== null) window.clearTimeout(elementSaveTimer.current);
     elementSaveTimer.current = window.setTimeout(() => void flushElementSaves(), 350);
   }, [flushElementSaves, selectedElementDefaults]);
+
+  const performImageAction = useCallback(async (
+    screenId: string,
+    elementId: string,
+    imageAction: ImageEditRequest,
+  ) => {
+    const formData = new FormData();
+    formData.append('action', imageAction.action);
+    formData.append('screenId', screenId);
+    formData.append('elementId', elementId);
+    if (imageAction.action === 'replace') {
+      formData.append('file', imageAction.file);
+    } else {
+      formData.append('prompt', imageAction.prompt);
+      if (imageAction.action === 'transform') {
+        formData.append('operation', imageAction.operation);
+        formData.append('sourceUrl', imageAction.sourceUrl);
+      }
+    }
+
+    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/images`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      body: formData,
+    });
+    const payload = await response.json().catch(() => null) as { imageUrl?: string; error?: string } | null;
+    if (!response.ok || !payload?.imageUrl) {
+      throw new Error(payload?.error || 'ImageKit could not update this image.');
+    }
+    return payload.imageUrl;
+  }, [projectId]);
 
   const requestExpoPreview = useCallback(async (action?: 'start' | 'sync' | 'stop') => {
     const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/expo-preview`, {
@@ -1552,6 +1713,7 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
 
       {editPopoverPosition && selectedEditableElement && typeof document !== 'undefined' && createPortal(
         <InlineEditPopover
+          key={`${activeScreenId}:${selectedEditableElement.id}`}
           advanced={advancedEdit}
           category={activeEditCategory}
           defaultText={selectedElementText || selectedEditableElement.label}
@@ -1562,6 +1724,8 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
           onChange={(changes) => updateElementOverrides(activeScreenId, selectedEditableElement.id, changes)}
           onClose={closeInlineEditor}
           onEditWithAI={focusChatForAiEdit}
+          imageUrl={selectedElementOverrides.imageUrl}
+          onImageAction={(imageAction) => performImageAction(activeScreenId, selectedEditableElement.id, imageAction)}
           overrides={selectedElementOverrides}
           position={editPopoverPosition}
         />,

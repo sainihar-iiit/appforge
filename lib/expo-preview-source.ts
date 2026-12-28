@@ -207,6 +207,32 @@ function textEditFor(node: AstNode, text: string, targetTestId: string): SourceE
   };
 }
 
+function imageSourceEdit(node: AstNode, imageUrl: string): SourceEdit {
+  const openingElement = node.openingElement;
+  if (!isAstNode(openingElement) || !['Image', 'ImageBackground'].includes(jsxName(openingElement.name))) {
+    throw new Error('Editable image components must use React Native Image or ImageBackground.');
+  }
+
+  const sourceAttribute = attributesOf(node).find((attribute) => attributeName(attribute) === 'source');
+  if (sourceAttribute && sourceAttribute.start !== null && sourceAttribute.end !== null) {
+    return {
+      start: sourceAttribute.start,
+      end: sourceAttribute.end,
+      text: `source={{ uri: ${JSON.stringify(imageUrl)} }}`,
+    };
+  }
+
+  if (openingElement.end === null || typeof openingElement.selfClosing !== 'boolean') {
+    throw new Error('The generated image has an invalid JSX element.');
+  }
+  const insertionPoint = openingElement.end - (openingElement.selfClosing ? 2 : 1);
+  return {
+    start: insertionPoint,
+    end: insertionPoint,
+    text: ` source={{ uri: ${JSON.stringify(imageUrl)} }}`,
+  };
+}
+
 function applyEdits(source: string, edits: SourceEdit[]) {
   const ordered = edits.sort((left, right) => right.start - left.start || right.end - left.end);
   let previousStart = source.length + 1;
@@ -242,6 +268,9 @@ export function applyExpoPreviewOverrides(
     if (elementOverrides.text !== undefined) {
       const edit = textEditFor(node, elementOverrides.text, testId);
       if (edit) edits.push(edit);
+    }
+    if (elementOverrides.imageUrl !== undefined) {
+      edits.push(imageSourceEdit(node, elementOverrides.imageUrl));
     }
   });
 
