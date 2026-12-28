@@ -6,6 +6,8 @@ import { z } from 'zod';
 import { db } from '@/db';
 import { projects } from '@/db/schema';
 import { validateAppDataModel } from '@/lib/app-data-model';
+import { applyExpoPreviewOverrides } from '@/lib/expo-preview-source';
+import { ImageKitError, isProjectImageKitAssetUrl } from '@/lib/imagekit';
 import {
   getCloudHikeScreenRun,
   getScreenGenerationWorkerUrl,
@@ -20,7 +22,7 @@ import {
 } from '@/lib/project-agent-state';
 import {
   APP_SCREEN_LIMIT,
-  createInlineEditAgent,
+  createGeneratedScreenEditAgent,
   createPlanningAgent,
   createScreenAgent,
   generatedScreenOutputSchema,
@@ -64,6 +66,11 @@ const commandSchema = z.discriminatedUnion('action', [
     message: z.string().trim().min(1).max(2000),
   }),
   z.object({
+    action: z.literal('edit-screen'),
+    screenId: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    message: z.string().trim().min(1).max(2000),
+  }),
+  z.object({
     action: z.literal('save-element'),
     screenId: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
     elementId: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
@@ -84,6 +91,7 @@ const commandSchema = z.discriminatedUnion('action', [
       borderWidth: z.number().min(0).max(20).optional(),
       borderRadius: z.number().min(0).max(120).optional(),
       opacity: z.number().min(0).max(1).optional(),
+      imageUrl: z.string().url().max(2048).optional(),
     }).strict().refine((value) => Object.keys(value).length > 0),
   }),
 ]);
@@ -367,7 +375,7 @@ ${JSON.stringify(dataModel ?? null)}
 - Use only the exact table ids and fields in the confirmed data model below. Collection names must be table ids; never put an entire app dataset or nested records into one JSON record.
 - Use the shared runtime ThemeProvider from ../theme. Theme changes update tokens without regenerating screens.
 - Every navigation id must exist in the confirmed plan. Unknown ids are handled by the app shell with a missing-screen message.
-- Stable testID values and the editableElements manifest are reserved for future canvas element selection and inline editing.
+- Stable testID values and the editableElements manifest are used by AppForge's inline editor. Keep each image entry attached to a React Native Image or ImageBackground component.
 </generated_app_contract>
 
 <screen_to_implement>
@@ -375,16 +383,18 @@ ${JSON.stringify(screen)}
 </screen_to_implement>`;
 }
 
-function componentEditInput(
+function generatedScreenEditInput(
   prompt: string,
   state: ProjectAgentState,
   screen: PlannedScreen,
   generatedScreen: GeneratedScreen,
-  elementId: string,
+  elementId: string | null,
   instruction: string,
 ) {
-  const element = generatedScreen.editableElements?.find((item) => item.id === elementId);
-  return `Update one selected component in this completed mobile app screen.
+  const element = elementId
+    ? generatedScreen.editableElements?.find((item) => item.id === elementId)
+    : null;
+  return `Update this completed mobile app screen according to the requested scope.
 
 <original_app_request>
 ${prompt}
@@ -395,8 +405,12 @@ ${JSON.stringify({ summary: state.summary, screen, dataModel: state.dataModel ??
 </screen_plan>
 
 <selected_component>
-${JSON.stringify(element)}
+${element ? JSON.stringify(element) : 'No individual component selected. Apply the instruction to the screen-level design or behavior requested by the user.'}
 </selected_component>
+
+<editing_scope>
+${element ? 'Keep changes focused on the selected component.' : 'Make the requested screen-level changes and preserve all unrelated screen content and behavior.'}
+</editing_scope>
 
 <current_screen_source>
 ${generatedScreen.componentCode}
@@ -407,7 +421,7 @@ ${instruction}
 </user_edit_instruction>`;
 }
 
-async function runInlineComponentEdit(
+async function runGeneratedScreenEdit(
   request: NextRequest,
   send: (event: AgentEvent) => void,
   projectId: string,
@@ -415,24 +429,27 @@ async function runInlineComponentEdit(
   prompt: string,
   state: ProjectAgentState,
   screenId: string,
-  elementId: string,
+  elementId: string | null,
   instruction: string,
 ) {
   const screen = state.plan?.find((item) => item.id === screenId);
   const generatedScreen = state.generatedScreens.find((item) => item.id === screenId);
-  const element = generatedScreen?.editableElements?.find((item) => item.id === elementId);
-  if (!screen || !generatedScreen || !element) {
-    send({ type: 'error', message: 'That component is no longer available. Refresh the workspace and select it again.' });
+  const element = elementId
+    ? generatedScreen?.editableElements?.find((item) => item.id === elementId)
+    : null;
+  if (!screen || !generatedScreen || (elementId && !element)) {
+    send({ type: 'error', message: 'That screen or component is no longer available. Refresh the workspace and select it again.' });
     return;
   }
+  const targetLabel = element?.label ?? screen.name;
 
   try {
-    send({ type: 'status', status: 'generating', message: `Updating ${element.label} on ${screen.name}…`, screenId });
+    send({ type: 'status', status: 'generating', message: `Updating ${targetLabel}…`, screenId });
     const output = await readStructuredOutput(
       request,
       send,
-      createInlineEditAgent(),
-      componentEditInput(prompt, state, screen, generatedScreen, elementId, instruction),
+      createGeneratedScreenEditAgent(),
+      generatedScreenEditInput(prompt, state, screen, generatedScreen, elementId, instruction),
       'componentCode',
       screenId,
     );
@@ -444,17 +461,26 @@ async function runInlineComponentEdit(
       || !validateGeneratedScreen(parsed.data, screen, state.plan ?? [])
       || [...previousElementIds].some((id) => !nextElementIds.has(id))
     ) {
-      throw new Error(`The AI agent returned invalid changes for ${element.label}.`);
+      throw new Error(`The AI agent returned invalid changes for ${targetLabel}.`);
     }
 
+    const imageOverrides: Record<string, EditableElementOverrides> = {};
+    for (const [id, overrides] of Object.entries(state.elementOverrides?.[screenId] ?? {})) {
+      if (overrides.imageUrl) imageOverrides[id] = { imageUrl: overrides.imageUrl };
+    }
+    const componentCode = Object.keys(imageOverrides).length
+      ? applyExpoPreviewOverrides(parsed.data.componentCode, screenId, imageOverrides)
+      : parsed.data.componentCode;
     const updatedScreen: GeneratedScreen = {
       ...generatedScreen,
-      componentCode: parsed.data.componentCode,
+      componentCode,
       navigationTargets: parsed.data.navigationTargets,
       editableElements: parsed.data.editableElements,
       generatedAt: new Date().toISOString(),
     };
-    const userMessage = `Edit ${element.label} on ${screen.name}: ${instruction}`;
+    const userMessage = element
+      ? `Edit ${element.label} on ${screen.name}: ${instruction}`
+      : `Update ${screen.name}: ${instruction}`;
     const nextState: ProjectAgentState = {
       ...state,
       status: 'completed',
@@ -462,7 +488,7 @@ async function runInlineComponentEdit(
       messages: [
         ...state.messages,
         createMessage('user', userMessage),
-        createMessage('assistant', `Updated ${element.label} on ${screen.name}. Review the preview and continue editing whenever you're ready.`),
+        createMessage('assistant', `Updated ${targetLabel}. Review the preview and continue editing whenever you're ready.`),
       ].slice(-40),
       error: null,
       liveScreenId: null,
@@ -484,11 +510,11 @@ async function runInlineComponentEdit(
       send({ type: 'error', message: 'This screen changed in another workspace. Refresh and reapply your edit.' });
       return;
     }
-    send({ type: 'status', status: 'completed', message: `${element.label} updated.`, screenId });
+    send({ type: 'status', status: 'completed', message: `${targetLabel} updated.`, screenId });
     send({ type: 'state', state: nextState });
   } catch (error) {
-    const errorMessage = getAgentFailureMessage(error, `I couldn't update ${element.label}. Please try a different instruction.`);
-    console.error('[project-agent] Inline component edit failed', {
+    const errorMessage = getAgentFailureMessage(error, `I couldn't update ${targetLabel}. Please try a different instruction.`);
+    console.error('[project-agent] Generated screen edit failed', {
       errorName: error instanceof Error ? error.name : 'UnknownError',
       errorStatus: getAgentFailureStatus(error),
       screenId,
@@ -1111,13 +1137,46 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
   if (command.action === 'save-element') {
     const generatedScreen = currentState.generatedScreens.find((screen) => screen.id === command.screenId);
     const element = generatedScreen?.editableElements?.find((item) => item.id === command.elementId);
-    if (currentState.status !== 'completed' || !element) {
+    if (currentState.status !== 'completed' || !generatedScreen || !element) {
       return NextResponse.json({ error: 'Select an editable component from a completed screen.' }, { status: 409 });
+    }
+    if (command.overrides.imageUrl !== undefined) {
+      if (element.elementType !== 'image') {
+        return NextResponse.json({ error: 'Only image components can use an image URL.' }, { status: 400 });
+      }
+      try {
+        if (!isProjectImageKitAssetUrl(command.overrides.imageUrl, projectId, command.screenId, command.elementId)) {
+          return NextResponse.json({ error: 'Choose an image managed by ImageKit for this component.' }, { status: 400 });
+        }
+      } catch (error) {
+        if (error instanceof ImageKitError) {
+          return NextResponse.json({ error: error.message }, { status: error.statusCode });
+        }
+        throw error;
+      }
     }
     const previousOverrides = currentState.elementOverrides?.[command.screenId]?.[command.elementId] ?? {};
     const elementOverrides: EditableElementOverrides = { ...previousOverrides, ...command.overrides };
+    let generatedScreens = currentState.generatedScreens;
+    if (command.overrides.imageUrl !== undefined) {
+      try {
+        const componentCode = applyExpoPreviewOverrides(
+          generatedScreen.componentCode,
+          generatedScreen.id,
+          { [element.id]: { imageUrl: elementOverrides.imageUrl } },
+        );
+        generatedScreens = currentState.generatedScreens.map((screen) => screen.id === generatedScreen.id
+          ? { ...screen, componentCode }
+          : screen);
+      } catch (error) {
+        return NextResponse.json({
+          error: error instanceof Error ? error.message : 'The selected image component could not be updated.',
+        }, { status: 422 });
+      }
+    }
     const nextState: ProjectAgentState = {
       ...currentState,
+      generatedScreens,
       elementOverrides: {
         ...currentState.elementOverrides,
         [command.screenId]: {
@@ -1144,14 +1203,15 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
     return NextResponse.json({ state: nextState }, { headers: { 'Cache-Control': 'no-store' } });
   }
 
-  if (command.action === 'edit-component') {
+  if (command.action === 'edit-component' || command.action === 'edit-screen') {
+    const elementId = command.action === 'edit-component' ? command.elementId : null;
     const screen = currentState.plan?.find((item) => item.id === command.screenId);
     const generatedScreen = currentState.generatedScreens.find((item) => item.id === command.screenId);
-    const element = generatedScreen?.editableElements?.find((item) => item.id === command.elementId);
-    if (currentState.status !== 'completed' || !screen || !generatedScreen || !element) {
-      return NextResponse.json({ error: 'Select a component from a completed screen before using AI editing.' }, { status: 409 });
+    const element = elementId ? generatedScreen?.editableElements?.find((item) => item.id === elementId) : null;
+    if (currentState.status !== 'completed' || !screen || !generatedScreen || (elementId && !element)) {
+      return NextResponse.json({ error: 'Select a generated screen before requesting an AI edit.' }, { status: 409 });
     }
-    return createEventStream(request, (send) => runInlineComponentEdit(
+    return createEventStream(request, (send) => runGeneratedScreenEdit(
       request,
       send,
       projectId,
@@ -1159,7 +1219,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       project.prompt,
       currentState,
       command.screenId,
-      command.elementId,
+      elementId,
       command.message,
     ));
   }

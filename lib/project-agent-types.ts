@@ -93,6 +93,7 @@ export type EditableElementOverrides = {
   borderWidth?: number;
   borderRadius?: number;
   opacity?: number;
+  imageUrl?: string;
 };
 
 export type ScreenElementOverrides = Record<string, Record<string, EditableElementOverrides>>;
