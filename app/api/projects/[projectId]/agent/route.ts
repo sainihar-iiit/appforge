@@ -20,6 +20,7 @@ import {
 } from '@/lib/project-agent-state';
 import {
   APP_SCREEN_LIMIT,
+  createInlineEditAgent,
   createPlanningAgent,
   createScreenAgent,
   generatedScreenOutputSchema,
@@ -31,6 +32,7 @@ import {
 } from '@/lib/project-agent';
 import type {
   GeneratedScreen,
+  EditableElementOverrides,
   PlannedScreen,
   ProjectAgentMessage,
   ProjectAgentState,
@@ -55,6 +57,35 @@ const commandSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('message'), message: z.string().trim().min(1).max(2000) }),
   z.object({ action: z.literal('reorder'), screenIds: z.array(z.string().min(1)).min(1).max(10) }),
   z.object({ action: z.literal('confirm') }),
+  z.object({
+    action: z.literal('edit-component'),
+    screenId: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    elementId: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    message: z.string().trim().min(1).max(2000),
+  }),
+  z.object({
+    action: z.literal('save-element'),
+    screenId: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    elementId: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    overrides: z.object({
+      text: z.string().max(500).optional(),
+      color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+      backgroundColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+      fontSize: z.number().min(8).max(80).optional(),
+      fontWeight: z.enum(['400', '500', '600', '700']).optional(),
+      textAlign: z.enum(['left', 'center', 'right']).optional(),
+      padding: z.number().min(0).max(100).optional(),
+      margin: z.number().min(0).max(100).optional(),
+      width: z.number().min(1).max(1000).optional(),
+      height: z.number().min(1).max(1000).optional(),
+      flexDirection: z.enum(['row', 'column']).optional(),
+      alignItems: z.enum(['flex-start', 'center', 'flex-end']).optional(),
+      borderColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+      borderWidth: z.number().min(0).max(20).optional(),
+      borderRadius: z.number().min(0).max(120).optional(),
+      opacity: z.number().min(0).max(1).optional(),
+    }).strict().refine((value) => Object.keys(value).length > 0),
+  }),
 ]);
 const screenJobPayloadSchema = z.object({
   projectId: z.string().uuid(),
@@ -342,6 +373,129 @@ ${JSON.stringify(dataModel ?? null)}
 <screen_to_implement>
 ${JSON.stringify(screen)}
 </screen_to_implement>`;
+}
+
+function componentEditInput(
+  prompt: string,
+  state: ProjectAgentState,
+  screen: PlannedScreen,
+  generatedScreen: GeneratedScreen,
+  elementId: string,
+  instruction: string,
+) {
+  const element = generatedScreen.editableElements?.find((item) => item.id === elementId);
+  return `Update one selected component in this completed mobile app screen.
+
+<original_app_request>
+${prompt}
+</original_app_request>
+
+<screen_plan>
+${JSON.stringify({ summary: state.summary, screen, dataModel: state.dataModel ?? null, themePackage: state.themePackage ?? null })}
+</screen_plan>
+
+<selected_component>
+${JSON.stringify(element)}
+</selected_component>
+
+<current_screen_source>
+${generatedScreen.componentCode}
+</current_screen_source>
+
+<user_edit_instruction>
+${instruction}
+</user_edit_instruction>`;
+}
+
+async function runInlineComponentEdit(
+  request: NextRequest,
+  send: (event: AgentEvent) => void,
+  projectId: string,
+  userId: string,
+  prompt: string,
+  state: ProjectAgentState,
+  screenId: string,
+  elementId: string,
+  instruction: string,
+) {
+  const screen = state.plan?.find((item) => item.id === screenId);
+  const generatedScreen = state.generatedScreens.find((item) => item.id === screenId);
+  const element = generatedScreen?.editableElements?.find((item) => item.id === elementId);
+  if (!screen || !generatedScreen || !element) {
+    send({ type: 'error', message: 'That component is no longer available. Refresh the workspace and select it again.' });
+    return;
+  }
+
+  try {
+    send({ type: 'status', status: 'generating', message: `Updating ${element.label} on ${screen.name}…`, screenId });
+    const output = await readStructuredOutput(
+      request,
+      send,
+      createInlineEditAgent(),
+      componentEditInput(prompt, state, screen, generatedScreen, elementId, instruction),
+      'componentCode',
+      screenId,
+    );
+    const parsed = generatedScreenOutputSchema.safeParse(output);
+    const previousElementIds = new Set((generatedScreen.editableElements ?? []).map((item) => item.id));
+    const nextElementIds = new Set(parsed.success ? parsed.data.editableElements.map((item) => item.id) : []);
+    if (
+      !parsed.success
+      || !validateGeneratedScreen(parsed.data, screen, state.plan ?? [])
+      || [...previousElementIds].some((id) => !nextElementIds.has(id))
+    ) {
+      throw new Error(`The AI agent returned invalid changes for ${element.label}.`);
+    }
+
+    const updatedScreen: GeneratedScreen = {
+      ...generatedScreen,
+      componentCode: parsed.data.componentCode,
+      navigationTargets: parsed.data.navigationTargets,
+      editableElements: parsed.data.editableElements,
+      generatedAt: new Date().toISOString(),
+    };
+    const userMessage = `Edit ${element.label} on ${screen.name}: ${instruction}`;
+    const nextState: ProjectAgentState = {
+      ...state,
+      status: 'completed',
+      generatedScreens: state.generatedScreens.map((item) => item.id === screenId ? updatedScreen : item),
+      messages: [
+        ...state.messages,
+        createMessage('user', userMessage),
+        createMessage('assistant', `Updated ${element.label} on ${screen.name}. Review the preview and continue editing whenever you're ready.`),
+      ].slice(-40),
+      error: null,
+      liveScreenId: null,
+      liveScreenCode: '',
+      progressMessage: null,
+      updatedAt: new Date().toISOString(),
+    };
+    const saved = await db.update(projects).set({
+      agentState: nextState,
+      updatedAt: new Date(),
+    }).where(and(
+      eq(projects.id, projectId),
+      eq(projects.userId, userId),
+      eq(projects.agentState, state),
+    )).returning({ id: projects.id });
+    if (!saved.length) {
+      const latestState = (await getOwnedProject(projectId, userId))?.agentState ?? null;
+      if (latestState) send({ type: 'state', state: latestState });
+      send({ type: 'error', message: 'This screen changed in another workspace. Refresh and reapply your edit.' });
+      return;
+    }
+    send({ type: 'status', status: 'completed', message: `${element.label} updated.`, screenId });
+    send({ type: 'state', state: nextState });
+  } catch (error) {
+    const errorMessage = getAgentFailureMessage(error, `I couldn't update ${element.label}. Please try a different instruction.`);
+    console.error('[project-agent] Inline component edit failed', {
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+      errorStatus: getAgentFailureStatus(error),
+      screenId,
+      elementId,
+    });
+    send({ type: 'error', message: errorMessage });
+  }
 }
 
 function createGenerationProgressPublisher(
@@ -952,6 +1106,62 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 
   if (!currentState) {
     return NextResponse.json({ error: 'The agent has not started planning this project yet.' }, { status: 409 });
+  }
+
+  if (command.action === 'save-element') {
+    const generatedScreen = currentState.generatedScreens.find((screen) => screen.id === command.screenId);
+    const element = generatedScreen?.editableElements?.find((item) => item.id === command.elementId);
+    if (currentState.status !== 'completed' || !element) {
+      return NextResponse.json({ error: 'Select an editable component from a completed screen.' }, { status: 409 });
+    }
+    const previousOverrides = currentState.elementOverrides?.[command.screenId]?.[command.elementId] ?? {};
+    const elementOverrides: EditableElementOverrides = { ...previousOverrides, ...command.overrides };
+    const nextState: ProjectAgentState = {
+      ...currentState,
+      elementOverrides: {
+        ...currentState.elementOverrides,
+        [command.screenId]: {
+          ...currentState.elementOverrides?.[command.screenId],
+          [command.elementId]: elementOverrides,
+        },
+      },
+      updatedAt: new Date().toISOString(),
+    };
+    const saved = await db.update(projects).set({
+      agentState: nextState,
+      updatedAt: new Date(),
+    }).where(and(
+      eq(projects.id, projectId),
+      eq(projects.userId, authenticated.identity.id),
+      eq(projects.agentState, currentState),
+    )).returning({ id: projects.id });
+    if (!saved.length) {
+      return NextResponse.json({
+        error: 'The screen changed in another workspace. Refresh and try again.',
+        state: (await getOwnedProject(projectId, authenticated.identity.id))?.agentState ?? null,
+      }, { status: 409 });
+    }
+    return NextResponse.json({ state: nextState }, { headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  if (command.action === 'edit-component') {
+    const screen = currentState.plan?.find((item) => item.id === command.screenId);
+    const generatedScreen = currentState.generatedScreens.find((item) => item.id === command.screenId);
+    const element = generatedScreen?.editableElements?.find((item) => item.id === command.elementId);
+    if (currentState.status !== 'completed' || !screen || !generatedScreen || !element) {
+      return NextResponse.json({ error: 'Select a component from a completed screen before using AI editing.' }, { status: 409 });
+    }
+    return createEventStream(request, (send) => runInlineComponentEdit(
+      request,
+      send,
+      projectId,
+      authenticated.identity.id,
+      project.prompt,
+      currentState,
+      command.screenId,
+      command.elementId,
+      command.message,
+    ));
   }
 
   if (command.action === 'message') {
