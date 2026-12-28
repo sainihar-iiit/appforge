@@ -209,38 +209,38 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
         .set({ status: 'failed', updatedAt: new Date() })
         .where(eq(projectBackends.projectId, projectId));
     }
-
-    async function generateAppDataModel(
-      request: NextRequest,
-      prompt: string,
-      summary: string,
-      plan: Array<{ id: string; name: string; purpose: string; keyFeatures: string[] }>,
-    ) {
-      const input = `Design the normalized database schema for this mobile app. Use the app requirements and screens below; do not return SQL.
-
-    <app_request>
-    ${prompt}
-    </app_request>
-
-    <confirmed_plan>
-    ${JSON.stringify({ summary, screens: plan })}
-    </confirmed_plan>`;
-      const result = await getProjectAgentRunner().run(createDataModelAgent(), input, {
-        signal: request.signal,
-        maxTurns: 2,
-      });
-      const parsed = appDataModelSchema.safeParse(result.finalOutput);
-      if (!parsed.success || !validateAppDataModel(parsed.data)) {
-        throw new Error('The AI agent returned an invalid relational app data model.');
-      }
-      return parsed.data;
-    }
     return NextResponse.json({
       error: 'CloudHike could not finish backend setup. Check your CloudHike connection and try again.',
     }, { status: 502 });
   } finally {
     await server.close();
   }
+}
+
+async function generateAppDataModel(
+  request: NextRequest,
+  prompt: string,
+  summary: string,
+  plan: Array<{ id: string; name: string; purpose: string; keyFeatures: string[] }>,
+) {
+  const input = `Design the normalized database schema for this mobile app. Use the app requirements and screens below; do not return SQL.
+
+<app_request>
+${prompt}
+</app_request>
+
+<confirmed_plan>
+${JSON.stringify({ summary, screens: plan })}
+</confirmed_plan>`;
+  const result = await getProjectAgentRunner().run(createDataModelAgent(), input, {
+    signal: request.signal,
+    maxTurns: 2,
+  });
+  const parsed = appDataModelSchema.safeParse(result.finalOutput);
+  if (!parsed.success || !validateAppDataModel(parsed.data)) {
+    throw new Error('The AI agent returned an invalid relational app data model.');
+  }
+  return parsed.data;
 }
 
 function requireTool(tools: CloudHikeTool[], name: string) {

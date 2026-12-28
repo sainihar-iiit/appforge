@@ -16,6 +16,7 @@ export const maxDuration = 30;
 
 type RouteParams = { params: Promise<{ projectId: string; tableId: string }> };
 type AppRecord = Record<string, unknown>;
+type AppDataSqlValue = string | number | boolean | null;
 
 export async function GET(request: NextRequest, { params }: RouteParams) {
   const authorized = await authorize(request, params);
@@ -70,7 +71,7 @@ export async function PUT(request: NextRequest, { params }: RouteParams) {
     return NextResponse.json({ error: 'Provide a valid record id and an object of table fields.' }, { status: 400 });
   }
 
-  let values: unknown[];
+  let values: AppDataSqlValue[];
   try {
     values = prepareFieldValues(input.value, authorized.table);
   } catch (error) {
@@ -163,9 +164,9 @@ function isValidRecordId(value: string) {
   return value.length > 0 && value.length <= 200 && !value.includes('\u0000');
 }
 
-function prepareFieldValues(input: AppRecord, table: AppDataTable) {
+function prepareFieldValues(input: AppRecord, table: AppDataTable): AppDataSqlValue[] {
   const fieldsByName = new Map(table.fields.map((field) => [field.name, field]));
-  const valuesByName = new Map<string, unknown>();
+  const valuesByName = new Map<string, AppDataSqlValue>();
   for (const [key, value] of Object.entries(input)) {
     const fieldName = toSnakeCase(key);
     const field = fieldsByName.get(fieldName);
@@ -181,21 +182,28 @@ function prepareFieldValues(input: AppRecord, table: AppDataTable) {
   return table.fields.map((field) => valuesByName.get(field.name) ?? null);
 }
 
-function validateFieldValue(field: AppDataField, value: unknown) {
+function validateFieldValue(field: AppDataField, value: unknown): AppDataSqlValue {
   if (value === null && !field.required) return null;
   if (value === null) throw new Error(`The "${toCamelCase(field.name)}" field is required.`);
-  const validByType: Record<AppDataFieldType, boolean> = {
-    text: typeof value === 'string' && value.length <= 20000,
-    integer: typeof value === 'number' && Number.isSafeInteger(value),
-    decimal: typeof value === 'number' && Number.isFinite(value),
-    boolean: typeof value === 'boolean',
-    date: typeof value === 'string' && isValidDate(value),
-    timestamp: typeof value === 'string' && isValidDate(value),
-  };
-  if (!validByType[field.type]) {
-    throw new Error(`The "${toCamelCase(field.name)}" field must be a valid ${field.type} value.`);
+  switch (field.type) {
+    case 'text':
+      if (typeof value === 'string' && value.length <= 20000) return value;
+      break;
+    case 'integer':
+      if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
+      break;
+    case 'decimal':
+      if (typeof value === 'number' && Number.isFinite(value)) return value;
+      break;
+    case 'boolean':
+      if (typeof value === 'boolean') return value;
+      break;
+    case 'date':
+    case 'timestamp':
+      if (typeof value === 'string' && isValidDate(value)) return value;
+      break;
   }
-  return value;
+  throw new Error(`The "${toCamelCase(field.name)}" field must be a valid ${field.type} value.`);
 }
 
 function isValidDate(value: string) {
