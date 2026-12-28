@@ -8,6 +8,7 @@ export async function getOwnedProject(projectId: string, userId: string) {
   const [project] = await db.select({
     id: projects.id,
     userId: projects.userId,
+    title: projects.title,
     prompt: projects.prompt,
     agentState: projects.agentState,
   }).from(projects).where(and(

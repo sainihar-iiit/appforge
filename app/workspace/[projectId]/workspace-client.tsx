@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { createPortal } from 'react-dom';
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
 import {
   AlignCenter,
   AlignLeft,
@@ -14,6 +15,8 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Columns3,
   Cloud,
   Code2,
@@ -71,7 +74,8 @@ type AgentCommand =
   | { action: 'reorder'; screenIds: string[] }
   | { action: 'confirm' }
   | { action: 'save-element'; screenId: string; elementId: string; overrides: EditableElementOverrides }
-  | { action: 'edit-component'; screenId: string; elementId: string; message: string };
+  | { action: 'edit-component'; screenId: string; elementId: string; message: string }
+  | { action: 'edit-screen'; screenId: string; message: string };
 
 type AgentEvent =
   | { type: 'heartbeat' }
@@ -103,6 +107,8 @@ const BACKEND_SERVICE_DETAILS: Record<CloudHikeService, { title: string; descrip
 type InlineEditCategory = 'content' | 'style' | 'layout' | 'advanced';
 type InlineEditPosition = { top: number; left: number };
 type ElementSave = { screenId: string; elementId: string; overrides: EditableElementOverrides };
+type ExpoPreviewStatus = 'idle' | 'unavailable' | 'starting' | 'ready' | 'error';
+type ExpoPreview = { status: ExpoPreviewStatus; url: string | null; message: string };
 
 const INLINE_EDIT_CATEGORIES: { id: InlineEditCategory; label: string; icon: LucideIcon }[] = [
   { id: 'content', label: 'Text', icon: Type },
@@ -204,6 +210,9 @@ type ScreenArtworkProps = {
   editMode?: boolean;
   selectedElementId?: string | null;
   onSelectElement?: (element: EditableElement, target: HTMLElement) => void;
+  navigationScreens?: PlannedScreen[];
+  activeScreenId?: string;
+  onNavigateScreen?: (screenId: string) => void;
 };
 
 function ScreenArtwork({
@@ -214,6 +223,9 @@ function ScreenArtwork({
   editMode = false,
   selectedElementId,
   onSelectElement,
+  navigationScreens = [],
+  activeScreenId,
+  onNavigateScreen,
 }: ScreenArtworkProps) {
   const usedElementIds = new Set<string>();
   const findElement = (predicate: (element: EditableElement) => boolean) => {
@@ -313,7 +325,20 @@ function ScreenArtwork({
         {inputElement && renderTarget(inputElement, 'generated-art-input', inputElement.label)}
         {remainingElements.map(renderExtraElement)}
       </div>
-      <div className="generated-art-tabs"><span /><span /><span /><span /></div>
+      <div aria-label="App screens" className="generated-art-tabs" role={navigationScreens.length ? 'tablist' : undefined}>
+        {navigationScreens.length ? navigationScreens.map((navigationScreen, index) => (
+          <button
+            aria-label={`Open ${navigationScreen.name}`}
+            aria-selected={activeScreenId === navigationScreen.id}
+            className={activeScreenId === navigationScreen.id ? 'is-active' : ''}
+            key={navigationScreen.id}
+            onClick={() => onNavigateScreen?.(navigationScreen.id)}
+            role="tab"
+            title={navigationScreen.name}
+            type="button"
+          >{index + 1}</button>
+        )) : <><span /><span /><span /><span /></>}
+      </div>
     </div>
   );
 }
@@ -326,6 +351,9 @@ function DevicePreview({
   editMode,
   selectedElementId,
   onSelectElement,
+  navigationScreens,
+  activeScreenId,
+  onNavigateScreen,
 }: ScreenArtworkProps) {
   return (
     <div className="device-frame">
@@ -338,6 +366,9 @@ function DevicePreview({
         projectTitle={projectTitle}
         screen={screen}
         selectedElementId={selectedElementId}
+        navigationScreens={navigationScreens}
+        activeScreenId={activeScreenId}
+        onNavigateScreen={onNavigateScreen}
       />
     </div>
   );
@@ -619,6 +650,11 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
   const [activeThemeId, setActiveThemeId] = useState(DEFAULT_THEME_PACKAGE.defaultThemeId);
   const [draggedScreen, setDraggedScreen] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(false);
+  const [expoPreview, setExpoPreview] = useState<ExpoPreview>({
+    status: 'idle',
+    url: null,
+    message: 'Start an Expo Go preview to test this app on a device.',
+  });
   const [showBackendDialog, setShowBackendDialog] = useState(false);
   const [backendConnected, setBackendConnected] = useState(false);
   const [backendSetup, setBackendSetup] = useState<BackendSetup | null>(null);
@@ -780,6 +816,66 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
     if (elementSaveTimer.current !== null) window.clearTimeout(elementSaveTimer.current);
     elementSaveTimer.current = window.setTimeout(() => void flushElementSaves(), 350);
   }, [flushElementSaves, selectedElementDefaults]);
+
+  const requestExpoPreview = useCallback(async (action?: 'start' | 'sync' | 'stop') => {
+    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/expo-preview`, {
+      method: action ? 'POST' : 'GET',
+      credentials: 'same-origin',
+      ...(action ? {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      } : { cache: 'no-store' as RequestCache }),
+    });
+    const payload = await response.json() as {
+      status?: ExpoPreviewStatus;
+      url?: string | null;
+      message?: string;
+      error?: string;
+    };
+    if (!payload.status || !payload.message) {
+      throw new Error(payload.error || 'Could not load the Expo preview status.');
+    }
+    const nextPreview: ExpoPreview = {
+      status: payload.status,
+      url: payload.url ?? null,
+      message: payload.message,
+    };
+    setExpoPreview(nextPreview);
+    return nextPreview;
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!showQr || expoPreview.status !== 'starting') return;
+    const poll = () => {
+      void requestExpoPreview().catch((error: unknown) => {
+        setExpoPreview({
+          status: 'error',
+          url: null,
+          message: error instanceof Error ? error.message : 'Could not load the Expo preview status.',
+        });
+      });
+    };
+    const timer = window.setInterval(poll, 2000);
+    return () => window.clearInterval(timer);
+  }, [expoPreview.status, requestExpoPreview, showQr]);
+
+  useEffect(() => {
+    if (
+      agentState?.status !== 'completed'
+      || elementSaving
+      || !['starting', 'ready'].includes(expoPreview.status)
+    ) return;
+    const timer = window.setTimeout(() => {
+      void requestExpoPreview('sync').catch((error: unknown) => {
+        setExpoPreview({
+          status: 'error',
+          url: null,
+          message: error instanceof Error ? error.message : 'Could not update the running Expo preview.',
+        });
+      });
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [agentState, elementSaving, expoPreview.status, requestExpoPreview]);
 
   useEffect(() => () => {
     if (elementSaveTimer.current !== null) window.clearTimeout(elementSaveTimer.current);
@@ -1023,6 +1119,20 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
     setAdvancedEdit(false);
   }
 
+  function navigateToScreen(screenId: string) {
+    if (!screens.some((screen) => screen.id === screenId)) return;
+    if (activeScreenId !== screenId) closeInlineEditor();
+    setSelectedScreen(screenId);
+    setActiveFile(`screens/${screenId}.tsx`);
+  }
+
+  function stepPreviewScreen(offset: number) {
+    if (screens.length < 2) return;
+    const currentIndex = screens.findIndex((screen) => screen.id === activeScreenId);
+    const nextIndex = (currentIndex + offset + screens.length) % screens.length;
+    navigateToScreen(screens[nextIndex].id);
+  }
+
   function focusChatForAiEdit() {
     setEditPopoverPosition(null);
     window.requestAnimationFrame(() => composerRef.current?.focus());
@@ -1032,15 +1142,20 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
     event.preventDefault();
     const message = composerText.trim();
     const inlineEditElement = editMode && agentState?.status === 'completed' ? selectedEditableElement : null;
-    if (!message || isWorking || (!inlineEditElement && agentState?.status !== 'awaiting_confirmation')) return;
+    const canEditSelectedScreen = agentState?.status === 'completed' && selectedGeneratedScreen;
+    if (!message || isWorking || (!canEditSelectedScreen && agentState?.status !== 'awaiting_confirmation')) return;
     setComposerText('');
-    if (inlineEditElement && selectedGeneratedScreen && selectedScreenData) {
-      void runAgentAction({
-        action: 'edit-component',
-        screenId: selectedScreenData.id,
-        elementId: inlineEditElement.id,
-        message,
-      });
+    if (canEditSelectedScreen && selectedScreenData) {
+      if (inlineEditElement) {
+        void runAgentAction({
+          action: 'edit-component',
+          screenId: selectedScreenData.id,
+          elementId: inlineEditElement.id,
+          message,
+        });
+      } else {
+        void runAgentAction({ action: 'edit-screen', screenId: selectedScreenData.id, message });
+      }
       return;
     }
     setAgentState((current) => current ? {
@@ -1120,8 +1235,9 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
   }
 
   const canRevisePlan = agentState?.status === 'awaiting_confirmation';
-  const canInlineEdit = agentState?.status === 'completed' && editMode && Boolean(selectedEditableElement);
-  const composerEnabled = canRevisePlan || canInlineEdit;
+  const canScreenChatEdit = agentState?.status === 'completed' && Boolean(selectedGeneratedScreen);
+  const canInlineEdit = canScreenChatEdit && editMode && Boolean(selectedEditableElement);
+  const composerEnabled = canRevisePlan || canScreenChatEdit;
   const isGenerating = agentState?.status === 'generating' || agentState?.status === 'awaiting_generation';
   const isPlanning = agentState?.status === 'planning';
   const plannedScreenCount = screens.length;
@@ -1230,24 +1346,28 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
             {!agentLoaded && <div className="agent-progress"><span className="agent-spinner" /><span>Connecting to your AI agent…</span></div>}
           </div>
           <form className={`chat-composer${!composerEnabled ? ' chat-composer--locked' : ''}`} onSubmit={submitChatMessage}>
-            {canInlineEdit && selectedEditableElement && selectedScreenData && (
-              <div className="inline-edit-chat-context"><Sparkles size={12} /><span>Editing <strong>{selectedEditableElement.label}</strong> on {selectedScreenData.name}</span><button aria-label="Clear component selection" onClick={closeInlineEditor} type="button"><X size={12} /></button></div>
+            {canScreenChatEdit && selectedScreenData && (
+              <div className="inline-edit-chat-context">
+                <Sparkles size={12} />
+                <span>{canInlineEdit && selectedEditableElement ? <>Editing <strong>{selectedEditableElement.label}</strong> on {selectedScreenData.name}</> : <>Screen target: <strong>{selectedScreenData.name}</strong></>}</span>
+                {canInlineEdit && <button aria-label="Clear component selection" onClick={closeInlineEditor} type="button"><X size={12} /></button>}
+              </div>
             )}
             <textarea
-              aria-label={canInlineEdit ? `Instructions for ${selectedEditableElement?.label}` : 'Message the AI assistant'}
+              aria-label={canInlineEdit ? `Instructions for ${selectedEditableElement?.label}` : canScreenChatEdit ? `Instructions for ${selectedScreenData?.name}` : 'Message the AI assistant'}
               disabled={!composerEnabled || isWorking}
               onChange={(event) => setComposerText(event.target.value)}
-              placeholder={canInlineEdit ? `Describe a change to ${selectedEditableElement?.label}…` : canRevisePlan ? 'Ask for a change to the plan…' : 'You can request changes after the plan is ready.'}
+              placeholder={canInlineEdit ? `Describe a change to ${selectedEditableElement?.label}…` : canScreenChatEdit ? `Ask for a change to ${selectedScreenData?.name}…` : canRevisePlan ? 'Ask for a change to the plan…' : 'You can request changes after the plan is ready.'}
               ref={composerRef}
               rows={3}
               value={composerText}
             />
             <div className="composer-footer">
-              <span className="composer-hint">{canInlineEdit ? 'AI will update this selected component' : canRevisePlan ? 'Your feedback updates the plan' : 'The agent will ask before generating'}</span>
+              <span className="composer-hint">{canInlineEdit ? 'AI will update this selected component' : canScreenChatEdit ? 'AI will update the selected screen' : canRevisePlan ? 'Your feedback updates the plan' : 'The agent will ask before generating'}</span>
               <button className="send-button" disabled={!composerEnabled || isWorking || !composerText.trim()} type="submit" aria-label="Send message"><ArrowUp size={16} /></button>
             </div>
           </form>
-          <div className="chat-footer-note"><span className={`online-dot${isWorking || isPlanning || isGenerating ? ' online-dot--working' : ''}`} />{isGenerating ? 'Generating screens one by one' : isPlanning ? 'Updating your app plan' : canRevisePlan ? 'Review your plan or ask for changes' : agentState?.status === 'completed' ? 'Your screen generation is complete' : agentState?.status === 'failed' ? 'The last step needs a retry' : 'AppForge is preparing your plan'}</div>
+          <div className="chat-footer-note"><span className={`online-dot${isWorking || isPlanning || isGenerating ? ' online-dot--working' : ''}`} />{isGenerating ? 'Generating screens one by one' : isPlanning ? 'Updating your app plan' : canRevisePlan ? 'Review your plan or ask for changes' : agentState?.status === 'completed' ? 'Chat with AI to update the selected screen' : agentState?.status === 'failed' ? 'The last step needs a retry' : 'AppForge is preparing your plan'}</div>
         </aside>
 
         <section className="canvas-panel" aria-label="Screen canvas" style={themeVariables}>
@@ -1277,11 +1397,7 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
                   className={`screen-card screen-card--planned${activeScreenId === screen.id ? ' screen-card--selected' : ''}${draggedScreen === screen.id ? ' screen-card--dragging' : ''}`}
                   draggable={canRevisePlan}
                   key={screen.id}
-                  onClick={() => {
-                    if (activeScreenId !== screen.id) closeInlineEditor();
-                    setSelectedScreen(screen.id);
-                    setActiveFile(`screens/${screen.id}.tsx`);
-                  }}
+                  onClick={() => navigateToScreen(screen.id)}
                   onDragEnd={() => setDraggedScreen(null)}
                   onDragOver={(event) => event.preventDefault()}
                   onDragStart={(event) => {
@@ -1312,7 +1428,27 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
         <aside className="preview-panel" style={themeVariables}>
           <div className="preview-topbar">
             <div className="preview-title"><span className="panel-kicker">LIVE OUTPUT</span><h2>Preview</h2></div>
-            <button className="preview-device-select" type="button"><Smartphone size={14} /> iPhone 16 <ChevronDown size={13} /></button>
+            <div className="preview-topbar-actions">
+              <button
+                className="preview-scan-button"
+                disabled={agentState?.status !== 'completed'}
+                onClick={() => {
+                  closeInlineEditor();
+                  setShowQr(true);
+                  setExpoPreview({ status: 'starting', url: null, message: 'Starting your Expo Go preview…' });
+                  void requestExpoPreview('start').catch((error: unknown) => {
+                    setExpoPreview({
+                      status: 'error',
+                      url: null,
+                      message: error instanceof Error ? error.message : 'Could not start the Expo preview.',
+                    });
+                  });
+                }}
+                title={agentState?.status === 'completed' ? 'Open a live Expo Go preview' : 'Generate all screens before testing on a device'}
+                type="button"
+              ><QrCode size={14} /> Scan QR Code</button>
+              <button className="preview-device-select" type="button"><Smartphone size={14} /> iPhone 16 <ChevronDown size={13} /></button>
+            </div>
           </div>
           <div className="preview-tabs" role="tablist" aria-label="Preview mode">
             <button aria-selected={activeTab === 'preview'} className={activeTab === 'preview' ? 'preview-tab is-active' : 'preview-tab'} onClick={() => setActiveTab('preview')} role="tab" type="button"><Smartphone size={14} /> App Preview</button>
@@ -1343,9 +1479,12 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
                   </div>
                 </div>
                 {selectedScreenData ? <DevicePreview
+                  activeScreenId={activeScreenId}
                   editMode={editMode}
                   editableElements={selectedGeneratedScreen?.editableElements}
                   onSelectElement={selectEditableElement}
+                  onNavigateScreen={navigateToScreen}
+                  navigationScreens={screens}
                   overrides={agentState?.elementOverrides?.[activeScreenId]}
                   projectTitle={projectTitle}
                   screen={selectedScreenData}
@@ -1353,11 +1492,14 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
                 /> : (
                   <div className="device-empty"><Smartphone size={25} /><strong>App preview</strong><span>Your planned screens will appear here.</span></div>
                 )}
+                {selectedScreenData && screens.length > 1 && (
+                  <div aria-label="Preview screen navigation" className="preview-screen-switcher">
+                    <button aria-label="Previous screen" onClick={() => stepPreviewScreen(-1)} type="button"><ChevronLeft size={15} /></button>
+                    <span><strong>{selectedScreenData.name}</strong><small>{screens.findIndex((screen) => screen.id === activeScreenId) + 1} of {screens.length} screens</small></span>
+                    <button aria-label="Next screen" onClick={() => stepPreviewScreen(1)} type="button"><ChevronRight size={15} /></button>
+                  </div>
+                )}
                 <div className="preview-caption"><span className="preview-build-dot" />{selectedGeneratedScreen ? 'Generated screen' : selectedScreenData ? 'Plan preview' : 'Waiting for screen plan'}{selectedScreenData && <> <span className="preview-divider">·</span> {selectedScreenData.name}</>}</div>
-              </div>
-              <div className="preview-lower-actions">
-                <button className="expo-button" onClick={() => { closeInlineEditor(); setShowQr(true); }} type="button"><QrCode size={16} /><span><strong>Scan with Expo Go</strong><small>Connect a build to test on your device</small></span><span className="expo-arrow">↗</span></button>
-                <div className="preview-utility-row"><span><span className="expo-status-dot" /> Expo Go preview</span><button type="button">Device settings <ChevronDown size={12} /></button></div>
               </div>
             </div>
           ) : (
@@ -1374,9 +1516,8 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
                         key={file.path}
                         onClick={() => {
                           if (!isFolder) {
-                            if (file.screenId && file.screenId !== activeScreenId) closeInlineEditor();
                             setActiveFile(file.path);
-                            if (file.screenId) setSelectedScreen(file.screenId);
+                            if (file.screenId) navigateToScreen(file.screenId);
                           }
                         }}
                         style={{ paddingLeft: `${12 + file.depth * 15}px` }}
@@ -1399,7 +1540,13 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
               </div>
             </div>
           )}
-          <div className="preview-bottom-bar"><span><span className="bottom-ready-dot" /> Development build</span><button type="button">Open in Expo <ChevronDown size={12} /></button></div>
+          <div className="preview-bottom-bar">
+            <span>
+              <span className={`bottom-ready-dot${expoPreview.status === 'ready' ? ' is-ready' : expoPreview.status === 'error' || expoPreview.status === 'unavailable' ? ' has-error' : ''}`} />
+              {expoPreview.status === 'ready' ? 'Expo Go preview ready' : expoPreview.status === 'starting' ? 'Starting Expo Go preview' : expoPreview.status === 'error' || expoPreview.status === 'unavailable' ? 'Expo Go preview unavailable' : 'Expo Go preview not started'}
+            </span>
+            {expoPreview.status === 'ready' && <button onClick={() => setShowQr(true)} type="button">Show QR code <QrCode size={12} /></button>}
+          </div>
         </aside>
       </div>
 
@@ -1426,17 +1573,54 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
             <button aria-label="Close QR code dialog" className="qr-close" onClick={() => setShowQr(false)} type="button"><X size={18} /></button>
             <span className="qr-dialog-icon"><QrCode size={21} /></span>
             <span className="panel-kicker">TEST ON YOUR DEVICE</span>
-            <h2 id="qr-dialog-title">Scan with Expo Go</h2>
-            <p>When a development build is connected, scan its QR code with Expo Go to test your project on a real device.</p>
-            <div aria-label="QR code placeholder" className="qr-placeholder">
-              <span className="qr-finder qr-finder--top-left"><i /></span>
-              <span className="qr-finder qr-finder--top-right"><i /></span>
-              <span className="qr-finder qr-finder--bottom-left"><i /></span>
-              <span className="qr-data-pattern" />
-              <span className="qr-center-mark"><Layers3 size={18} /></span>
+            <h2 id="qr-dialog-title">Open in Expo Go</h2>
+            <p>{expoPreview.status === 'ready'
+              ? 'Scan this code with Expo Go. Changes made in AppForge sync to the running app automatically.'
+              : 'AppForge will show a device-ready QR code once the Expo preview server is running.'}</p>
+            {expoPreview.status === 'ready' && expoPreview.url
+              ? <QRCodeSVG aria-label="Expo Go preview QR code" className="qr-code" includeMargin level="M" size={184} value={expoPreview.url} />
+              : <div className={`qr-preview-state${expoPreview.status === 'error' || expoPreview.status === 'unavailable' ? ' is-error' : ''}`} role="status">
+                {expoPreview.status === 'starting' && <span className="agent-spinner" />}
+                <span>{expoPreview.message}</span>
+              </div>}
+            {expoPreview.url && <code className="qr-preview-url">{expoPreview.url}</code>}
+            <span className={`qr-note${expoPreview.status === 'error' || expoPreview.status === 'unavailable' ? ' is-error' : ''}`}>
+              <span className="expo-status-dot" /> {expoPreview.status === 'ready' ? 'Connected to the Expo tunnel' : expoPreview.status === 'starting' ? 'Starting Metro and its device tunnel' : expoPreview.status === 'idle' ? 'Preview stopped' : 'Setup needs attention'}
+            </span>
+            <div className="qr-dialog-actions">
+              {(expoPreview.status === 'error' || expoPreview.status === 'idle') && (
+                <button
+                  className="qr-done-button"
+                  onClick={() => {
+                    setExpoPreview({ status: 'starting', url: null, message: 'Starting your Expo Go preview…' });
+                    void requestExpoPreview('start').catch((error: unknown) => {
+                      setExpoPreview({
+                        status: 'error',
+                        url: null,
+                        message: error instanceof Error ? error.message : 'Could not start the Expo preview.',
+                      });
+                    });
+                  }}
+                  type="button"
+                >{expoPreview.status === 'error' ? 'Retry preview' : 'Start preview'}</button>
+              )}
+              {expoPreview.status === 'ready' && (
+                <button
+                  className="qr-stop-button"
+                  onClick={() => {
+                    void requestExpoPreview('stop').catch((error: unknown) => {
+                      setExpoPreview({
+                        status: 'error',
+                        url: null,
+                        message: error instanceof Error ? error.message : 'Could not stop the Expo preview.',
+                      });
+                    });
+                  }}
+                  type="button"
+                >Stop preview</button>
+              )}
+              <button className="qr-done-button" onClick={() => setShowQr(false)} type="button">Done</button>
             </div>
-            <span className="qr-note"><span className="expo-status-dot" /> Waiting for a development build</span>
-            <button className="qr-done-button" onClick={() => setShowQr(false)} type="button">Done</button>
           </section>
         </div>
       )}
