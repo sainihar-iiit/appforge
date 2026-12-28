@@ -76,6 +76,27 @@ export type EditableElement = {
   elementType: 'text' | 'button' | 'input' | 'card' | 'image' | 'container';
 };
 
+export type EditableElementOverrides = {
+  text?: string;
+  color?: string;
+  backgroundColor?: string;
+  fontSize?: number;
+  fontWeight?: '400' | '500' | '600' | '700';
+  textAlign?: 'left' | 'center' | 'right';
+  padding?: number;
+  margin?: number;
+  width?: number;
+  height?: number;
+  flexDirection?: 'row' | 'column';
+  alignItems?: 'flex-start' | 'center' | 'flex-end';
+  borderColor?: string;
+  borderWidth?: number;
+  borderRadius?: number;
+  opacity?: number;
+};
+
+export type ScreenElementOverrides = Record<string, Record<string, EditableElementOverrides>>;
+
 export type WorkspaceProjectFile = {
   path: string;
   name: string;
@@ -165,6 +186,7 @@ export type ProjectAgentState = {
   themePackage?: AppThemePackage | null;
   messages: ProjectAgentMessage[];
   generatedScreens: GeneratedScreen[];
+  elementOverrides?: ScreenElementOverrides;
   nextScreenIndex: number;
   error: string | null;
   updatedAt: string;

@@ -1,38 +1,61 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { createPortal } from 'react-dom';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
   ArrowDownToLine,
   ArrowUp,
   Boxes,
+  Brush,
   Check,
   CheckCircle2,
   ChevronDown,
+  Columns3,
   Cloud,
   Code2,
+  CornerDownRight,
   Database,
+  Expand,
   FileCode2,
   FileJson2,
   Folder,
   FolderOpen,
   GripVertical,
   HardDrive,
+  Layers,
   KeyRound,
+  Layout,
   Layers3,
   Mail,
+  Move,
   MoreHorizontal,
   Palette,
+  Pencil,
   QrCode,
   Server,
   Share2,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
+  Square,
+  Type,
   X,
   type LucideIcon,
 } from 'lucide-react';
 import { buildWorkspaceProjectFiles, type GeneratedAppBackendConfig } from '@/lib/generated-app-files';
-import { DEFAULT_THEME_PACKAGE, type AppDataModel, type PlannedScreen, type ProjectAgentMessage, type ProjectAgentState } from '@/lib/project-agent-types';
+import {
+  DEFAULT_THEME_PACKAGE,
+  type AppDataModel,
+  type EditableElement,
+  type EditableElementOverrides,
+  type PlannedScreen,
+  type ProjectAgentMessage,
+  type ProjectAgentState,
+} from '@/lib/project-agent-types';
 import { CLOUDHIKE_SERVICES, type CloudHikeService } from '@/lib/cloudhike-services';
 
 type WorkspaceClientProps = {
@@ -46,7 +69,9 @@ type AgentCommand =
   | { action: 'start' }
   | { action: 'message'; message: string }
   | { action: 'reorder'; screenIds: string[] }
-  | { action: 'confirm' };
+  | { action: 'confirm' }
+  | { action: 'save-element'; screenId: string; elementId: string; overrides: EditableElementOverrides }
+  | { action: 'edit-component'; screenId: string; elementId: string; message: string };
 
 type AgentEvent =
   | { type: 'heartbeat' }
@@ -75,6 +100,86 @@ const BACKEND_SERVICE_DETAILS: Record<CloudHikeService, { title: string; descrip
   email: { title: 'Email', description: 'Send transactional messages.', icon: Mail },
 };
 
+type InlineEditCategory = 'content' | 'style' | 'layout' | 'advanced';
+type InlineEditPosition = { top: number; left: number };
+type ElementSave = { screenId: string; elementId: string; overrides: EditableElementOverrides };
+
+const INLINE_EDIT_CATEGORIES: { id: InlineEditCategory; label: string; icon: LucideIcon }[] = [
+  { id: 'content', label: 'Text', icon: Type },
+  { id: 'style', label: 'Style', icon: Palette },
+  { id: 'layout', label: 'Layout', icon: Layout },
+  { id: 'advanced', label: 'More', icon: SlidersHorizontal },
+];
+
+function getElementOverrideStyle(overrides: EditableElementOverrides): CSSProperties {
+  const hasFlexLayout = Boolean(overrides.flexDirection || overrides.alignItems);
+  return {
+    display: hasFlexLayout ? 'flex' : undefined,
+    color: overrides.color,
+    backgroundColor: overrides.backgroundColor,
+    fontSize: overrides.fontSize,
+    fontWeight: overrides.fontWeight,
+    textAlign: overrides.textAlign,
+    padding: overrides.padding,
+    margin: overrides.margin,
+    width: overrides.width,
+    height: overrides.height,
+    flexDirection: overrides.flexDirection,
+    alignItems: overrides.alignItems,
+    borderColor: overrides.borderColor,
+    borderWidth: overrides.borderWidth,
+    borderStyle: overrides.borderWidth ? 'solid' : undefined,
+    borderRadius: overrides.borderRadius,
+    opacity: overrides.opacity,
+  };
+}
+
+function getEditPopoverPosition(target: HTMLElement): InlineEditPosition {
+  const rect = target.getBoundingClientRect();
+  const width = Math.min(360, window.innerWidth - 24);
+  return {
+    top: Math.max(12, Math.min(rect.bottom + 9, window.innerHeight - 470)),
+    left: Math.max(12, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 12)),
+  };
+}
+
+function toHexColor(value: string, fallback: string): string {
+  if (/^#[0-9a-f]{6}$/i.test(value)) return value;
+  const rgb = value.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?/i);
+  if (!rgb) return fallback;
+  if (rgb[4] !== undefined && Number(rgb[4]) === 0) return fallback;
+  return `#${rgb.slice(1, 4).map((channel) => Number(channel).toString(16).padStart(2, '0')).join('')}`;
+}
+
+function getComputedElementDefaults(target: HTMLElement): EditableElementOverrides {
+  const styles = window.getComputedStyle(target);
+  const fontWeight = styles.fontWeight as EditableElementOverrides['fontWeight'];
+  const textAlign = styles.textAlign as EditableElementOverrides['textAlign'];
+  const flexDirection = styles.flexDirection as EditableElementOverrides['flexDirection'];
+  const alignItems = styles.alignItems as EditableElementOverrides['alignItems'];
+  const numberValue = (value: string) => {
+    const parsed = Number.parseFloat(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  };
+  return {
+    color: toHexColor(styles.color, '#30362c'),
+    backgroundColor: toHexColor(styles.backgroundColor, '#ffffff'),
+    fontSize: numberValue(styles.fontSize),
+    fontWeight: ['400', '500', '600', '700'].includes(fontWeight ?? '') ? fontWeight : '500',
+    textAlign: ['left', 'center', 'right'].includes(textAlign ?? '') ? textAlign : 'left',
+    padding: numberValue(styles.padding),
+    margin: numberValue(styles.margin),
+    width: numberValue(styles.width),
+    height: numberValue(styles.height),
+    flexDirection: ['row', 'column'].includes(flexDirection ?? '') ? flexDirection : 'column',
+    alignItems: ['flex-start', 'center', 'flex-end'].includes(alignItems ?? '') ? alignItems : 'center',
+    borderColor: toHexColor(styles.borderColor, '#dce4cd'),
+    borderWidth: numberValue(styles.borderWidth),
+    borderRadius: numberValue(styles.borderRadius),
+    opacity: numberValue(styles.opacity),
+  };
+}
+
 function isCloudHikeService(value: string): value is CloudHikeService {
   return CLOUDHIKE_SERVICES.some((service) => service === value);
 }
@@ -91,28 +196,419 @@ type CanvasThemeVariables = CSSProperties & {
   '--app-theme-accent': string;
 };
 
-function ScreenArtwork({ screen, projectTitle }: { screen: PlannedScreen; projectTitle: string }) {
+type ScreenArtworkProps = {
+  screen: PlannedScreen;
+  projectTitle: string;
+  editableElements?: EditableElement[];
+  overrides?: Record<string, EditableElementOverrides>;
+  editMode?: boolean;
+  selectedElementId?: string | null;
+  onSelectElement?: (element: EditableElement, target: HTMLElement) => void;
+};
+
+function ScreenArtwork({
+  screen,
+  projectTitle,
+  editableElements = [],
+  overrides = {},
+  editMode = false,
+  selectedElementId,
+  onSelectElement,
+}: ScreenArtworkProps) {
+  const usedElementIds = new Set<string>();
+  const findElement = (predicate: (element: EditableElement) => boolean) => {
+    const element = editableElements.find((item) => !usedElementIds.has(item.id) && predicate(item));
+    if (element) usedElementIds.add(element.id);
+    return element;
+  };
+  const titleElement = findElement((element) => element.elementType === 'text' && /title|heading|header|name/i.test(`${element.id} ${element.label}`))
+    ?? findElement((element) => element.elementType === 'text');
+  const purposeElement = findElement((element) => element.elementType === 'text' && /subtitle|description|body|summary/i.test(`${element.id} ${element.label}`))
+    ?? findElement((element) => element.elementType === 'text');
+  const brandElement = findElement((element) => /brand|logo/i.test(`${element.id} ${element.label}`));
+  const featureElement = findElement((element) => element.elementType === 'card' || element.elementType === 'container');
+  const imageElement = findElement((element) => element.elementType === 'image');
+  const buttonElement = findElement((element) => element.elementType === 'button');
+  const inputElement = findElement((element) => element.elementType === 'input');
+  const listElements = screen.keyFeatures.slice(0, 3).map(() => findElement((element) => element.elementType === 'text' || element.elementType === 'button'));
+
+  function renderTarget(
+    element: EditableElement | undefined,
+    className: string,
+    fallback: ReactNode,
+    defaultStyle?: CSSProperties,
+  ) {
+    if (!element) return <div className={className} style={defaultStyle}>{fallback}</div>;
+    const elementOverrides = overrides[element.id] ?? {};
+    return (
+      <div
+        aria-label={editMode ? `Select ${element.label}` : undefined}
+        aria-pressed={editMode ? selectedElementId === element.id : undefined}
+        className={`${className}${editMode ? ' generated-art-editable' : ''}${editMode && selectedElementId === element.id ? ' generated-art-editable--selected' : ''}`}
+        data-editable-element={element.id}
+        onClick={editMode ? (event) => { event.stopPropagation(); onSelectElement?.(element, event.currentTarget); } : undefined}
+        onKeyDown={editMode ? (event: KeyboardEvent<HTMLDivElement>) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onSelectElement?.(element, event.currentTarget);
+          }
+        } : undefined}
+        role={editMode ? 'button' : undefined}
+        style={{ ...defaultStyle, ...getElementOverrideStyle(elementOverrides) }}
+        tabIndex={editMode ? 0 : undefined}
+      >
+        {elementOverrides.text ?? fallback}
+      </div>
+    );
+  }
+
+  const remainingElements = editableElements.filter((element) => !usedElementIds.has(element.id));
+  const featureImage = imageElement
+    ? renderTarget(imageElement, 'generated-art-feature-mark', <Brush size={12} />)
+    : <span className="generated-art-feature-mark"><Layers3 size={12} /></span>;
+  const renderExtraElement = (element: EditableElement) => {
+    const elementOverrides = overrides[element.id] ?? {};
+    const previewText = elementOverrides.text ?? element.label;
+    const componentClass = `generated-art-extra generated-art-extra--${element.elementType}`;
+    return (
+      <div
+        aria-label={editMode ? `Select ${element.label}` : undefined}
+        aria-pressed={editMode ? selectedElementId === element.id : undefined}
+        className={`${componentClass}${editMode ? ' generated-art-editable' : ''}${editMode && selectedElementId === element.id ? ' generated-art-editable--selected' : ''}`}
+        data-editable-element={element.id}
+        key={element.id}
+        onClick={editMode ? (event) => { event.stopPropagation(); onSelectElement?.(element, event.currentTarget); } : undefined}
+        onKeyDown={editMode ? (event: KeyboardEvent<HTMLDivElement>) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onSelectElement?.(element, event.currentTarget);
+          }
+        } : undefined}
+        role={editMode ? 'button' : undefined}
+        style={getElementOverrideStyle(elementOverrides)}
+        tabIndex={editMode ? 0 : undefined}
+      >
+        {element.elementType === 'input' && <span className="generated-art-input-indicator" />}
+        {element.elementType === 'image' && <span className="generated-art-image-indicator"><Brush size={10} /></span>}
+        <span>{previewText}</span>
+      </div>
+    );
+  };
+
   return (
     <div className="generated-screen-art">
       <div className="generated-art-status"><span>9:41</span><span>● ● ▰</span></div>
-      <div className="generated-art-brand"><span className="generated-art-mark"><Sparkles size={9} /></span>{projectTitle}</div>
-      <strong className="generated-art-title">{screen.name}</strong>
-      <span className="generated-art-purpose">{screen.purpose}</span>
-      <div className="generated-art-feature"><span className="generated-art-feature-mark"><Layers3 size={12} /></span><span /><span /><span /></div>
+      {renderTarget(brandElement, 'generated-art-brand', <><span className="generated-art-mark"><Sparkles size={9} /></span>{projectTitle}</>)}
+      {renderTarget(titleElement, 'generated-art-title', screen.name)}
+      {renderTarget(purposeElement, 'generated-art-purpose', screen.purpose)}
+      {renderTarget(featureElement, 'generated-art-feature', <>{featureImage}<span /><span /><span /></>)}
       <div className="generated-art-list">
-        {screen.keyFeatures.slice(0, 3).map((feature, index) => <span key={`${screen.id}-${index}`}><i />{feature}</span>)}
+        {screen.keyFeatures.slice(0, 3).map((feature, index) => (
+          <div className="generated-art-list-item" key={`${screen.id}-${index}`}>
+            <i />
+            {renderTarget(listElements[index], 'generated-art-list-copy', feature)}
+          </div>
+        ))}
+        {buttonElement && renderTarget(buttonElement, 'generated-art-action', buttonElement.label)}
+        {inputElement && renderTarget(inputElement, 'generated-art-input', inputElement.label)}
+        {remainingElements.map(renderExtraElement)}
       </div>
       <div className="generated-art-tabs"><span /><span /><span /><span /></div>
     </div>
   );
 }
 
-function DevicePreview({ screen, projectTitle }: { screen: PlannedScreen; projectTitle: string }) {
+function DevicePreview({
+  screen,
+  projectTitle,
+  editableElements,
+  overrides,
+  editMode,
+  selectedElementId,
+  onSelectElement,
+}: ScreenArtworkProps) {
   return (
     <div className="device-frame">
       <div className="device-island" />
-      <ScreenArtwork screen={screen} projectTitle={projectTitle} />
+      <ScreenArtwork
+        editMode={editMode}
+        editableElements={editableElements}
+        onSelectElement={onSelectElement}
+        overrides={overrides}
+        projectTitle={projectTitle}
+        screen={screen}
+        selectedElementId={selectedElementId}
+      />
     </div>
+  );
+}
+
+type InlineEditPopoverProps = {
+  element: EditableElement;
+  defaultText: string;
+  defaults: EditableElementOverrides;
+  overrides: EditableElementOverrides;
+  position: InlineEditPosition;
+  advanced: boolean;
+  category: InlineEditCategory;
+  onAdvancedChange: (advanced: boolean) => void;
+  onCategoryChange: (category: InlineEditCategory) => void;
+  onChange: (overrides: EditableElementOverrides) => void;
+  onClose: () => void;
+  onEditWithAI: () => void;
+};
+
+function InlineEditPopover({
+  element,
+  defaultText,
+  defaults,
+  overrides,
+  position,
+  advanced,
+  category,
+  onAdvancedChange,
+  onCategoryChange,
+  onChange,
+  onClose,
+  onEditWithAI,
+}: InlineEditPopoverProps) {
+  const supportsText = ['text', 'button', 'input'].includes(element.elementType);
+  const updateNumber = (key: keyof EditableElementOverrides, value: string, min: number, max: number) => {
+    const numericValue = Number(value);
+    if (value === '' || !Number.isFinite(numericValue) || numericValue < min || numericValue > max) return;
+    switch (key) {
+      case 'fontSize': onChange({ fontSize: numericValue }); break;
+      case 'padding': onChange({ padding: numericValue }); break;
+      case 'margin': onChange({ margin: numericValue }); break;
+      case 'width': onChange({ width: numericValue }); break;
+      case 'height': onChange({ height: numericValue }); break;
+      case 'borderWidth': onChange({ borderWidth: numericValue }); break;
+      case 'borderRadius': onChange({ borderRadius: numericValue }); break;
+      case 'opacity': onChange({ opacity: numericValue }); break;
+      default: break;
+    }
+  };
+  const textField = (
+    <label className="inline-edit-field inline-edit-field--full">
+      <span>Text</span>
+      <input
+        maxLength={500}
+        onChange={(event) => onChange({ text: event.target.value })}
+        placeholder={defaultText}
+        type="text"
+        value={overrides.text ?? defaultText}
+      />
+    </label>
+  );
+  const colorField = (key: 'color' | 'backgroundColor' | 'borderColor', label: string, fallback: string) => (
+    <label className="inline-edit-color-field">
+      <span>{label}</span>
+      <span className="inline-edit-color-control">
+        <input
+          aria-label={label}
+          onChange={(event) => {
+            if (key === 'color') onChange({ color: event.target.value });
+            else if (key === 'backgroundColor') onChange({ backgroundColor: event.target.value });
+            else onChange({ borderColor: event.target.value });
+          }}
+          type="color"
+          value={overrides[key] ?? defaults[key] ?? fallback}
+        />
+        <code>{overrides[key] ?? defaults[key] ?? fallback}</code>
+      </span>
+    </label>
+  );
+  const numberField = (
+    key: keyof EditableElementOverrides,
+    label: string,
+    value: number | undefined,
+    fallback: number,
+    min: number,
+    max: number,
+  ) => (
+    <label className="inline-edit-field">
+      <span>{label}</span>
+      <input
+        max={max}
+        min={min}
+        onChange={(event) => updateNumber(key, event.target.value, min, max)}
+        type="number"
+        step={key === 'opacity' ? 0.05 : 1}
+        value={value ?? fallback}
+      />
+    </label>
+  );
+
+  return (
+    <section
+      aria-label={`Edit ${element.label}`}
+      className={`inline-edit-popover${advanced ? ' inline-edit-popover--advanced' : ''}`}
+      onClick={(event) => event.stopPropagation()}
+      role="dialog"
+      style={{ top: position.top, left: position.left }}
+    >
+      <header className="inline-edit-header">
+        <span className="inline-edit-element-icon"><Square size={14} /></span>
+        <div className="inline-edit-title">
+          <span className="panel-kicker">{advanced ? 'ADVANCED EDIT' : 'QUICK EDIT'}</span>
+          <strong title={element.label}>{element.label}</strong>
+        </div>
+        <button aria-label="Close component editor" className="inline-edit-close" onClick={onClose} type="button"><X size={15} /></button>
+      </header>
+      <div className="inline-edit-mode-switch" role="group" aria-label="Editing mode">
+        <button aria-pressed={!advanced} className={!advanced ? 'is-active' : ''} onClick={() => onAdvancedChange(false)} type="button"><Pencil size={12} /> Quick edit</button>
+        <button aria-pressed={advanced} className={advanced ? 'is-active' : ''} onClick={() => onAdvancedChange(true)} type="button"><SlidersHorizontal size={12} /> Advanced edit</button>
+      </div>
+      {advanced && (
+        <nav aria-label="Component properties" className="inline-edit-categories">
+          {INLINE_EDIT_CATEGORIES.map(({ id, label, icon: Icon }) => (
+            <button
+              aria-pressed={category === id}
+              className={category === id ? 'inline-edit-category is-active' : 'inline-edit-category'}
+              key={id}
+              onClick={() => onCategoryChange(id)}
+              type="button"
+            >
+              <Icon size={13} /><span>{label}</span>
+            </button>
+          ))}
+        </nav>
+      )}
+      <div className="inline-edit-properties">
+        {!advanced ? (
+          <>
+            {supportsText && textField}
+            <div className="inline-edit-field-row">
+              {colorField('color', 'Text color', '#30362c')}
+              {colorField('backgroundColor', 'Background', '#ffffff')}
+            </div>
+            {numberField('fontSize', 'Font size', overrides.fontSize ?? defaults.fontSize, 14, 8, 80)}
+          </>
+        ) : category === 'content' ? (
+          <>
+            {supportsText && textField}
+            <div className="inline-edit-property-section">
+              <h3><Type size={13} /> Typography</h3>
+              <div className="inline-edit-field-row">
+                {numberField('fontSize', 'Font size', overrides.fontSize ?? defaults.fontSize, 14, 8, 80)}
+                <label className="inline-edit-field">
+                  <span>Weight</span>
+                  <select onChange={(event) => onChange({ fontWeight: event.target.value as EditableElementOverrides['fontWeight'] })} value={overrides.fontWeight ?? defaults.fontWeight ?? '500'}>
+                    <option value="400">Regular</option><option value="500">Medium</option><option value="600">Semibold</option><option value="700">Bold</option>
+                  </select>
+                </label>
+              </div>
+              <div aria-label="Text alignment" className="inline-edit-align-options" role="group">
+                {([
+                  ['left', AlignLeft],
+                  ['center', AlignCenter],
+                  ['right', AlignRight],
+                ] as const).map(([align, Icon]) => (
+                  <button
+                    aria-label={`Align ${align}`}
+                    aria-pressed={(overrides.textAlign ?? defaults.textAlign ?? 'left') === align}
+                    className={(overrides.textAlign ?? defaults.textAlign ?? 'left') === align ? 'is-active' : ''}
+                    key={align}
+                    onClick={() => onChange({ textAlign: align })}
+                    type="button"
+                  ><Icon size={14} /></button>
+                ))}
+              </div>
+            </div>
+          </>
+        ) : category === 'style' ? (
+          <>
+            <div className="inline-edit-property-section">
+              <h3><Brush size={13} /> Colors &amp; background</h3>
+              <div className="inline-edit-color-list">
+                {colorField('color', 'Text color', '#30362c')}
+                {colorField('backgroundColor', 'Background', '#ffffff')}
+              </div>
+            </div>
+            <div className="inline-edit-property-section">
+              <h3><Type size={13} /> Typography</h3>
+              <div className="inline-edit-field-row">
+                {numberField('fontSize', 'Font size', overrides.fontSize ?? defaults.fontSize, 14, 8, 80)}
+                <label className="inline-edit-field">
+                  <span>Weight</span>
+                  <select onChange={(event) => onChange({ fontWeight: event.target.value as EditableElementOverrides['fontWeight'] })} value={overrides.fontWeight ?? defaults.fontWeight ?? '500'}>
+                    <option value="400">Regular</option><option value="500">Medium</option><option value="600">Semibold</option><option value="700">Bold</option>
+                  </select>
+                </label>
+              </div>
+              <div aria-label="Text alignment" className="inline-edit-align-options" role="group">
+                {([
+                  ['left', AlignLeft],
+                  ['center', AlignCenter],
+                  ['right', AlignRight],
+                ] as const).map(([align, Icon]) => (
+                  <button
+                    aria-label={`Align ${align}`}
+                    aria-pressed={(overrides.textAlign ?? defaults.textAlign ?? 'left') === align}
+                    className={(overrides.textAlign ?? defaults.textAlign ?? 'left') === align ? 'is-active' : ''}
+                    key={align}
+                    onClick={() => onChange({ textAlign: align })}
+                    type="button"
+                  ><Icon size={14} /></button>
+                ))}
+              </div>
+            </div>
+          </>
+        ) : category === 'layout' ? (
+          <>
+            <div className="inline-edit-property-section">
+              <h3><Move size={13} /> Spacing</h3>
+              <div className="inline-edit-field-row">
+                {numberField('padding', 'Padding', overrides.padding ?? defaults.padding, 8, 0, 100)}
+                {numberField('margin', 'Margin', overrides.margin ?? defaults.margin, 0, 0, 100)}
+              </div>
+            </div>
+            <div className="inline-edit-property-section">
+              <h3><Expand size={13} /> Size</h3>
+              <div className="inline-edit-field-row">
+                {numberField('width', 'Width', overrides.width ?? defaults.width, 150, 1, 1000)}
+                {numberField('height', 'Height', overrides.height ?? defaults.height, 40, 1, 1000)}
+              </div>
+            </div>
+            <div className="inline-edit-property-section">
+              <h3><Columns3 size={13} /> Arrangement</h3>
+              <div className="inline-edit-field-row">
+                <label className="inline-edit-field">
+                  <span>Direction</span>
+                  <select onChange={(event) => onChange({ flexDirection: event.target.value as EditableElementOverrides['flexDirection'] })} value={overrides.flexDirection ?? defaults.flexDirection ?? 'column'}>
+                    <option value="column">Vertical</option><option value="row">Horizontal</option>
+                  </select>
+                </label>
+                <label className="inline-edit-field">
+                  <span>Alignment</span>
+                  <select onChange={(event) => onChange({ alignItems: event.target.value as EditableElementOverrides['alignItems'] })} value={overrides.alignItems ?? defaults.alignItems ?? 'center'}>
+                    <option value="flex-start">Start</option><option value="center">Center</option><option value="flex-end">End</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="inline-edit-property-section">
+              <h3><Square size={13} /> Borders</h3>
+              <div className="inline-edit-color-list">{colorField('borderColor', 'Border color', '#dce4cd')}</div>
+              <div className="inline-edit-field-row">
+                {numberField('borderWidth', 'Border width', overrides.borderWidth ?? defaults.borderWidth, 0, 0, 20)}
+                {numberField('borderRadius', 'Corner radius', overrides.borderRadius ?? defaults.borderRadius, 8, 0, 120)}
+              </div>
+            </div>
+            <div className="inline-edit-property-section">
+              <h3><Layers size={13} /> Component settings</h3>
+              {numberField('opacity', 'Opacity', overrides.opacity ?? defaults.opacity, 1, 0, 1)}
+            </div>
+          </>
+        )}
+      </div>
+      <footer className="inline-edit-footer">
+        <button className="inline-edit-ai-button" onClick={onEditWithAI} type="button"><Sparkles size={13} /> Edit with AI <CornerDownRight size={12} /></button>
+      </footer>
+    </section>
   );
 }
 
@@ -134,6 +630,14 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
   const [agentLoaded, setAgentLoaded] = useState(false);
   const [isWorking, setIsWorking] = useState(false);
   const [composerText, setComposerText] = useState('');
+  const [editMode, setEditMode] = useState(false);
+  const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
+  const [selectedElementText, setSelectedElementText] = useState('');
+  const [selectedElementDefaults, setSelectedElementDefaults] = useState<EditableElementOverrides>({});
+  const [editPopoverPosition, setEditPopoverPosition] = useState<InlineEditPosition | null>(null);
+  const [advancedEdit, setAdvancedEdit] = useState(false);
+  const [activeEditCategory, setActiveEditCategory] = useState<InlineEditCategory>('content');
+  const [elementSaving, setElementSaving] = useState(false);
   const [liveAssistantText, setLiveAssistantText] = useState('');
   const [liveCode, setLiveCode] = useState('');
   const [liveCodeScreenId, setLiveCodeScreenId] = useState('');
@@ -142,6 +646,11 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
   const initializedProject = useRef<string | null>(null);
   const automaticScreenIndex = useRef<number | null>(null);
   const exportMenuRef = useRef<HTMLDetailsElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const editTargetRef = useRef<HTMLElement | null>(null);
+  const pendingElementSaves = useRef(new Map<string, ElementSave>());
+  const elementSaveTimer = useRef<number | null>(null);
+  const elementSaveInFlight = useRef(false);
 
   const screens = agentState?.plan ?? [];
   const generatedScreens = agentState?.generatedScreens ?? [];
@@ -163,6 +672,8 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
   const activeScreenId = screens.some((screen) => screen.id === selectedScreen) ? selectedScreen : screens[0]?.id ?? '';
   const selectedScreenData = screens.find((screen) => screen.id === activeScreenId);
   const selectedGeneratedScreen = generatedScreens.find((screen) => screen.id === selectedScreenData?.id);
+  const selectedEditableElement = selectedGeneratedScreen?.editableElements?.find((element) => element.id === selectedElementId) ?? null;
+  const selectedElementOverrides = agentState?.elementOverrides?.[activeScreenId]?.[selectedElementId ?? ''] ?? {};
   const generatedBackendConfig: GeneratedAppBackendConfig | undefined = (
     backendSetup?.status === 'ready'
     && backendSetup.dataModel
@@ -196,6 +707,100 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
       setActiveThemeId(themePackage.defaultThemeId);
     }
   }, [activeThemeId, themePackage]);
+
+  const flushElementSaves = useCallback(async () => {
+    if (elementSaveInFlight.current || !pendingElementSaves.current.size) return;
+    const batch = [...pendingElementSaves.current.entries()];
+    pendingElementSaves.current.clear();
+    elementSaveInFlight.current = true;
+    setElementSaving(true);
+    let failed = false;
+    try {
+      for (const [, save] of batch) {
+        const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/agent`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'save-element', ...save }),
+        });
+        const payload = await response.json() as { state?: ProjectAgentState | null; error?: string };
+        if (!response.ok || !payload.state) throw new Error(payload.error || 'Could not save the component changes.');
+        setAgentState((current) => current
+          ? { ...payload.state!, elementOverrides: current.elementOverrides ?? payload.state?.elementOverrides }
+          : payload.state ?? null);
+      }
+    } catch (error) {
+      failed = true;
+      for (const [key, save] of batch) {
+        const newerSave = pendingElementSaves.current.get(key);
+        pendingElementSaves.current.set(key, {
+          ...save,
+          overrides: { ...save.overrides, ...newerSave?.overrides },
+        });
+      }
+      setAgentError(error instanceof Error ? error.message : 'Could not save the component changes.');
+    } finally {
+      elementSaveInFlight.current = false;
+      setElementSaving(false);
+      if (!failed && pendingElementSaves.current.size) {
+        elementSaveTimer.current = window.setTimeout(() => void flushElementSaves(), 0);
+      }
+    }
+  }, [projectId]);
+
+  const updateElementOverrides = useCallback((screenId: string, elementId: string, changes: EditableElementOverrides) => {
+    const normalizedChanges = changes.flexDirection || changes.alignItems
+      ? {
+        flexDirection: changes.flexDirection ?? selectedElementDefaults.flexDirection ?? 'column',
+        alignItems: changes.alignItems ?? selectedElementDefaults.alignItems ?? 'center',
+        ...changes,
+      }
+      : changes;
+    setAgentError('');
+    setAgentState((current) => current ? {
+      ...current,
+      elementOverrides: {
+        ...current.elementOverrides,
+        [screenId]: {
+          ...current.elementOverrides?.[screenId],
+          [elementId]: {
+            ...current.elementOverrides?.[screenId]?.[elementId],
+            ...normalizedChanges,
+          },
+        },
+      },
+    } : current);
+    const key = `${screenId}:${elementId}`;
+    const queued = pendingElementSaves.current.get(key);
+    pendingElementSaves.current.set(key, {
+      screenId,
+      elementId,
+      overrides: { ...queued?.overrides, ...normalizedChanges },
+    });
+    if (elementSaveTimer.current !== null) window.clearTimeout(elementSaveTimer.current);
+    elementSaveTimer.current = window.setTimeout(() => void flushElementSaves(), 350);
+  }, [flushElementSaves, selectedElementDefaults]);
+
+  useEffect(() => () => {
+    if (elementSaveTimer.current !== null) window.clearTimeout(elementSaveTimer.current);
+  }, []);
+
+  useEffect(() => {
+    if (!editPopoverPosition) return;
+    const reposition = () => {
+      if (editTargetRef.current?.isConnected) {
+        setEditPopoverPosition(getEditPopoverPosition(editTargetRef.current));
+      } else {
+        setEditPopoverPosition(null);
+      }
+    };
+    window.addEventListener('resize', reposition);
+    window.addEventListener('scroll', reposition, true);
+    return () => {
+      window.removeEventListener('resize', reposition);
+      window.removeEventListener('scroll', reposition, true);
+    };
+  }, [editPopoverPosition]);
 
   const loadBackendStatus = useCallback(async (isCurrent: () => boolean = () => true) => {
     const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/backend`, {
@@ -399,11 +1004,45 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
     void runAgentAction({ action: 'reorder', screenIds: next.map((screen) => screen.id) });
   }
 
+  function selectEditableElement(element: EditableElement, target: HTMLElement) {
+    editTargetRef.current = target;
+    setSelectedElementId(element.id);
+    setSelectedElementText(target.textContent?.trim() || element.label);
+    setSelectedElementDefaults(getComputedElementDefaults(target));
+    setEditPopoverPosition(getEditPopoverPosition(target));
+    setAdvancedEdit(false);
+    setActiveEditCategory('content');
+  }
+
+  function closeInlineEditor() {
+    editTargetRef.current = null;
+    setSelectedElementId(null);
+    setSelectedElementText('');
+    setSelectedElementDefaults({});
+    setEditPopoverPosition(null);
+    setAdvancedEdit(false);
+  }
+
+  function focusChatForAiEdit() {
+    setEditPopoverPosition(null);
+    window.requestAnimationFrame(() => composerRef.current?.focus());
+  }
+
   function submitChatMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const message = composerText.trim();
-    if (!message || isWorking || agentState?.status !== 'awaiting_confirmation') return;
+    const inlineEditElement = editMode && agentState?.status === 'completed' ? selectedEditableElement : null;
+    if (!message || isWorking || (!inlineEditElement && agentState?.status !== 'awaiting_confirmation')) return;
     setComposerText('');
+    if (inlineEditElement && selectedGeneratedScreen && selectedScreenData) {
+      void runAgentAction({
+        action: 'edit-component',
+        screenId: selectedScreenData.id,
+        elementId: inlineEditElement.id,
+        message,
+      });
+      return;
+    }
     setAgentState((current) => current ? {
       ...current,
       status: 'planning',
@@ -481,6 +1120,8 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
   }
 
   const canRevisePlan = agentState?.status === 'awaiting_confirmation';
+  const canInlineEdit = agentState?.status === 'completed' && editMode && Boolean(selectedEditableElement);
+  const composerEnabled = canRevisePlan || canInlineEdit;
   const isGenerating = agentState?.status === 'generating' || agentState?.status === 'awaiting_generation';
   const isPlanning = agentState?.status === 'planning';
   const plannedScreenCount = screens.length;
@@ -501,9 +1142,9 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
         </div>
         <div className="workspace-header-actions">
           {backendConnected && <span aria-label={backendBadgeText} className={`backend-connected-badge${backendSetup?.status === 'failed' ? ' backend-connected-badge--error' : ''}`} title={backendBadgeText}>{backendSetup?.status === 'failed' ? <X size={13} /> : <CheckCircle2 size={13} />}<span>{backendBadgeText}</span></span>}
-          <span className="workspace-save-status"><span /> Saved</span>
+          <span className="workspace-save-status"><span />{elementSaving || pendingElementSaves.current.size ? 'Saving edits…' : 'Saved'}</span>
           {backendConnected ? (
-            <button className="workspace-action workspace-action--backend" onClick={() => setShowBackendDialog(true)} type="button"><Cloud size={15} /><span>Backend</span></button>
+            <button className="workspace-action workspace-action--backend" onClick={() => { closeInlineEditor(); setShowBackendDialog(true); }} type="button"><Cloud size={15} /><span>Backend</span></button>
           ) : (
             <form action="/api/cloudhike/connect" className="workspace-connect-form" method="post">
               <input name="projectId" type="hidden" value={projectId} />
@@ -588,11 +1229,22 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
             {agentError && <div className="agent-error" role="alert"><span>{agentError}</span>{(!agentState || agentState.status === 'failed' || agentState.status === 'awaiting_generation') && <button onClick={() => void runAgentAction(agentState?.plan ? { action: 'confirm' } : { action: 'start' })} type="button">Retry</button>}</div>}
             {!agentLoaded && <div className="agent-progress"><span className="agent-spinner" /><span>Connecting to your AI agent…</span></div>}
           </div>
-          <form className={`chat-composer${!canRevisePlan ? ' chat-composer--locked' : ''}`} onSubmit={submitChatMessage}>
-            <textarea aria-label="Message the AI assistant" disabled={!canRevisePlan || isWorking} onChange={(event) => setComposerText(event.target.value)} placeholder={canRevisePlan ? 'Ask for a change to the plan…' : 'You can request changes after the plan is ready.'} rows={3} value={composerText} />
+          <form className={`chat-composer${!composerEnabled ? ' chat-composer--locked' : ''}`} onSubmit={submitChatMessage}>
+            {canInlineEdit && selectedEditableElement && selectedScreenData && (
+              <div className="inline-edit-chat-context"><Sparkles size={12} /><span>Editing <strong>{selectedEditableElement.label}</strong> on {selectedScreenData.name}</span><button aria-label="Clear component selection" onClick={closeInlineEditor} type="button"><X size={12} /></button></div>
+            )}
+            <textarea
+              aria-label={canInlineEdit ? `Instructions for ${selectedEditableElement?.label}` : 'Message the AI assistant'}
+              disabled={!composerEnabled || isWorking}
+              onChange={(event) => setComposerText(event.target.value)}
+              placeholder={canInlineEdit ? `Describe a change to ${selectedEditableElement?.label}…` : canRevisePlan ? 'Ask for a change to the plan…' : 'You can request changes after the plan is ready.'}
+              ref={composerRef}
+              rows={3}
+              value={composerText}
+            />
             <div className="composer-footer">
-              <span className="composer-hint">{canRevisePlan ? 'Your feedback updates the plan' : 'The agent will ask before generating'}</span>
-              <button className="send-button" disabled={!canRevisePlan || isWorking || !composerText.trim()} type="submit" aria-label="Send message"><ArrowUp size={16} /></button>
+              <span className="composer-hint">{canInlineEdit ? 'AI will update this selected component' : canRevisePlan ? 'Your feedback updates the plan' : 'The agent will ask before generating'}</span>
+              <button className="send-button" disabled={!composerEnabled || isWorking || !composerText.trim()} type="submit" aria-label="Send message"><ArrowUp size={16} /></button>
             </div>
           </form>
           <div className="chat-footer-note"><span className={`online-dot${isWorking || isPlanning || isGenerating ? ' online-dot--working' : ''}`} />{isGenerating ? 'Generating screens one by one' : isPlanning ? 'Updating your app plan' : canRevisePlan ? 'Review your plan or ask for changes' : agentState?.status === 'completed' ? 'Your screen generation is complete' : agentState?.status === 'failed' ? 'The last step needs a retry' : 'AppForge is preparing your plan'}</div>
@@ -625,7 +1277,11 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
                   className={`screen-card screen-card--planned${activeScreenId === screen.id ? ' screen-card--selected' : ''}${draggedScreen === screen.id ? ' screen-card--dragging' : ''}`}
                   draggable={canRevisePlan}
                   key={screen.id}
-                  onClick={() => { setSelectedScreen(screen.id); setActiveFile(`screens/${screen.id}.tsx`); }}
+                  onClick={() => {
+                    if (activeScreenId !== screen.id) closeInlineEditor();
+                    setSelectedScreen(screen.id);
+                    setActiveFile(`screens/${screen.id}.tsx`);
+                  }}
                   onDragEnd={() => setDraggedScreen(null)}
                   onDragOver={(event) => event.preventDefault()}
                   onDragStart={(event) => {
@@ -660,20 +1316,47 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
           </div>
           <div className="preview-tabs" role="tablist" aria-label="Preview mode">
             <button aria-selected={activeTab === 'preview'} className={activeTab === 'preview' ? 'preview-tab is-active' : 'preview-tab'} onClick={() => setActiveTab('preview')} role="tab" type="button"><Smartphone size={14} /> App Preview</button>
-            <button aria-selected={activeTab === 'code'} className={activeTab === 'code' ? 'preview-tab is-active' : 'preview-tab'} onClick={() => setActiveTab('code')} role="tab" type="button"><Code2 size={14} /> Code</button>
+            <button aria-selected={activeTab === 'code'} className={activeTab === 'code' ? 'preview-tab is-active' : 'preview-tab'} onClick={() => { closeInlineEditor(); setActiveTab('code'); }} role="tab" type="button"><Code2 size={14} /> Code</button>
           </div>
 
           {activeTab === 'preview' ? (
             <div className="preview-content" role="tabpanel">
               <div className="preview-stage">
-                <div className="preview-stage-top"><span className="preview-stage-label"><span /> {selectedGeneratedScreen ? 'Screen generated' : 'Screen concept'}</span><button className="preview-refresh" type="button" aria-label="Preview options"><MoreHorizontal size={17} /></button></div>
-                {selectedScreenData ? <DevicePreview screen={selectedScreenData} projectTitle={projectTitle} /> : (
+                <div className="preview-stage-top">
+                  <span className="preview-stage-label"><span /> {selectedGeneratedScreen ? 'Screen generated' : 'Screen concept'}</span>
+                  <div className="preview-stage-actions">
+                    {selectedGeneratedScreen?.editableElements?.length ? (
+                      <button
+                        aria-pressed={editMode}
+                        className={`preview-edit-toggle${editMode ? ' is-active' : ''}`}
+                        disabled={agentState?.status !== 'completed'}
+                        onClick={() => {
+                          const nextEditMode = !editMode;
+                          setEditMode(nextEditMode);
+                          if (!nextEditMode) closeInlineEditor();
+                        }}
+                        title={agentState?.status === 'completed' ? (editMode ? 'Exit edit mode' : 'Edit this screen') : 'Editing will be available when generation is complete'}
+                        type="button"
+                      ><Pencil size={12} /><span>{editMode ? 'Done' : 'Edit'}</span></button>
+                    ) : null}
+                    <button className="preview-refresh" type="button" aria-label="Preview options"><MoreHorizontal size={17} /></button>
+                  </div>
+                </div>
+                {selectedScreenData ? <DevicePreview
+                  editMode={editMode}
+                  editableElements={selectedGeneratedScreen?.editableElements}
+                  onSelectElement={selectEditableElement}
+                  overrides={agentState?.elementOverrides?.[activeScreenId]}
+                  projectTitle={projectTitle}
+                  screen={selectedScreenData}
+                  selectedElementId={selectedElementId}
+                /> : (
                   <div className="device-empty"><Smartphone size={25} /><strong>App preview</strong><span>Your planned screens will appear here.</span></div>
                 )}
                 <div className="preview-caption"><span className="preview-build-dot" />{selectedGeneratedScreen ? 'Generated screen' : selectedScreenData ? 'Plan preview' : 'Waiting for screen plan'}{selectedScreenData && <> <span className="preview-divider">·</span> {selectedScreenData.name}</>}</div>
               </div>
               <div className="preview-lower-actions">
-                <button className="expo-button" onClick={() => setShowQr(true)} type="button"><QrCode size={16} /><span><strong>Scan with Expo Go</strong><small>Connect a build to test on your device</small></span><span className="expo-arrow">↗</span></button>
+                <button className="expo-button" onClick={() => { closeInlineEditor(); setShowQr(true); }} type="button"><QrCode size={16} /><span><strong>Scan with Expo Go</strong><small>Connect a build to test on your device</small></span><span className="expo-arrow">↗</span></button>
                 <div className="preview-utility-row"><span><span className="expo-status-dot" /> Expo Go preview</span><button type="button">Device settings <ChevronDown size={12} /></button></div>
               </div>
             </div>
@@ -691,6 +1374,7 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
                         key={file.path}
                         onClick={() => {
                           if (!isFolder) {
+                            if (file.screenId && file.screenId !== activeScreenId) closeInlineEditor();
                             setActiveFile(file.path);
                             if (file.screenId) setSelectedScreen(file.screenId);
                           }
@@ -719,6 +1403,23 @@ export default function WorkspaceClient({ projectId, projectTitle, projectPrompt
         </aside>
       </div>
 
+      {editPopoverPosition && selectedEditableElement && typeof document !== 'undefined' && createPortal(
+        <InlineEditPopover
+          advanced={advancedEdit}
+          category={activeEditCategory}
+          defaultText={selectedElementText || selectedEditableElement.label}
+          defaults={selectedElementDefaults}
+          element={selectedEditableElement}
+          onAdvancedChange={setAdvancedEdit}
+          onCategoryChange={setActiveEditCategory}
+          onChange={(changes) => updateElementOverrides(activeScreenId, selectedEditableElement.id, changes)}
+          onClose={closeInlineEditor}
+          onEditWithAI={focusChatForAiEdit}
+          overrides={selectedElementOverrides}
+          position={editPopoverPosition}
+        />,
+        document.body,
+      )}
       {showQr && (
         <div className="qr-overlay" onClick={() => setShowQr(false)}>
           <section aria-labelledby="qr-dialog-title" aria-modal="true" className="qr-dialog" onClick={(event) => event.stopPropagation()} role="dialog">
